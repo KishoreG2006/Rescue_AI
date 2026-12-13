@@ -67,6 +67,28 @@ Every minute lost between a road collision and definitive trauma care dramatical
 
 ---
 
+## 🖼️ UI Screens & Downloadable Gallery
+
+Below are the high-resolution UI screen mockups and architecture graphics created for RescueNet AI. You can right-click any image to download or inspect them:
+
+| UI Screen / Graphic | Description | Download Link |
+| :--- | :--- | :--- |
+| **1. Hospital Portal (`TraumaReady`)** | Live incoming ambulance ETA stream, ICU & trauma bay occupancy rates, ED diversion toggle, and SBAR clinical handovers. | [Download UI Screen (`.jpg`)](src/assets/images/rescuenet_hospital_portal_screen_1797183445179.jpg) |
+| **2. Command Centre Dashboard** | Google Maps corridor grid with active incidents, moving units, hospital pins, and autonomous orchestration timeline. | [Download UI Screen (`.jpg`)](src/assets/images/rescuenet_command_centre_screen_1797183457397.jpg) |
+| **3. Public Responder SOS & CrashSense** | 7-tier impact test presets, 60-second safety countdown, manual SOS, and FirstAid Guardian AI recommendations. | [Download UI Screen (`.jpg`)](src/assets/images/rescuenet_public_sos_screen_1797183467449.jpg) |
+| **4. Multi-Portal Ecosystem Overview** | Complete architecture layout covering all 7 role-based portals and workflows. | [Download Graphic (`.jpg`)](src/assets/images/rescuenet_portals_overview_1797179970137.jpg) |
+| **5. CrashSense & SafeRoute Pipeline** | Detailed sensor impact evaluation and OSRM/Google Maps routing fallback architecture. | [Download Graphic (`.jpg`)](src/assets/images/rescuenet_crashsense_flow_1797179973370.jpg) |
+
+<p align="center">
+  <img src="src/assets/images/rescuenet_hospital_portal_screen_1797183445179.jpg" alt="Hospital Portal UI Screen" width="48%" />
+  <img src="src/assets/images/rescuenet_command_centre_screen_1797183457397.jpg" alt="Command Centre UI Screen" width="48%" />
+  <br /><br />
+  <img src="src/assets/images/rescuenet_public_sos_screen_1797183467449.jpg" alt="Public SOS UI Screen" width="48%" />
+  <img src="src/assets/images/rescuenet_portals_overview_1797179970137.jpg" alt="Portals Overview" width="48%" />
+</p>
+
+---
+
 ## Core Engines & Architecture
 
 <p align="center">
