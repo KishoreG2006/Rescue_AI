@@ -1,0 +1,6 @@
+{
+  "name": "RescueNet AI",
+  "description": "Emergency accident detection, offline RescueMesh queue, SafeRoute dispatch, hospital TraumaReady handover, and multi-portal operations platform.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,982 @@
+# PROJECT: RESCUENET AI
+## Autonomous Accident Detection, Emergency Response, Ambulance Dispatch, Volunteer Assistance and Smart Hospital Coordination System
+
+### 1. ROLE AND EXPECTATIONS
+
+Act as a senior software architect, full-stack developer, Flutter developer, backend engineer, AI/ML engineer, cloud architect, cybersecurity engineer, and independent QA tester.
+
+Your responsibility is to inspect, improve, integrate, test, and complete my existing RescueNet AI project.
+
+This is not a request to create a basic prototype or a new UI-only application.
+
+I need a fully integrated, autonomous, multi-user emergency response system in which all the major workflows operate automatically with minimal human intervention.
+
+**Do not remove existing features, simplify the architecture, replace working modules unnecessarily, or create fake functionality just to make the application appear complete.**
+
+First inspect my entire existing project, understand its architecture and implemented features, and then improve the existing codebase.
+
+---
+
+# 2. PROJECT OBJECTIVE
+
+RescueNet AI aims to reduce the time between a road accident and the arrival of emergency medical assistance.
+
+The system must connect:
+
+1. Victim / Public Mobile Application
+2. Central Cloud Backend
+3. Admin / Server Monitoring Application
+4. Ambulance Driver Mobile Application
+5. Hospital Management Portal
+6. Nearby Emergency Volunteers
+7. AI-Based First Aid Assistance
+8. Location Tracking and Intelligent Route Optimization
+9. Emergency SMS and Notification System
+
+The complete workflow should operate automatically after an accident is detected, except for decisions that require human confirmation, such as a volunteer accepting a request or an ambulance driver confirming a hospital destination.
+
+---
+
+# 3. USER ROLES AND SEPARATE INTERFACES
+
+Create separate, professional UI designs and role-based functionality.
+
+### A. Victim / Public Mobile Application
+
+Users must be able to:
+
+- Register and log in.
+- Enter their basic personal information.
+- Save emergency contact details.
+- Enter previous medical conditions, allergies, blood group, and relevant medical history.
+- Update their profile and medical information.
+- Enable location permissions.
+- Connect with the vehicle sensor hardware in a future enhancement.
+- Manually enter sensor readings for software testing.
+- View accident detection status.
+- View emergency response status.
+- Receive ambulance location and ETA.
+- Access AI First Aid Guardian.
+- Communicate in Tamil and English initially, with an architecture supporting additional languages.
+- Receive emergency notifications.
+
+### B. Admin / Server Monitoring Application
+
+The admin is the central authority.
+
+Admin capabilities:
+
+- Secure administrator authentication.
+- Monitor all registered users.
+- Monitor ambulance drivers.
+- Monitor registered hospitals.
+- View all active and historical incidents.
+- View incident locations on a live map.
+- Monitor crash severity and emergency status.
+- Monitor ambulance assignments and locations.
+- Monitor hospital notifications and responses.
+- Monitor volunteer responses.
+- View emergency SMS delivery and acknowledgement status.
+- View the complete incident lifecycle.
+- Receive new incident notifications automatically.
+- Refresh incident monitoring automatically every 10 seconds, preferably using WebSockets or real-time event updates, with polling as a fallback.
+- View backend health and connected devices.
+- View system activity logs.
+- Manage users, drivers, hospitals, and their access.
+- Delete or deactivate accounts only through authorized admin actions.
+- Maintain cloud records and audit logs.
+
+**Important:** The admin mobile application should act as the monitoring and administrative control interface. Do not make the mobile application the only production backend server.
+
+If I log in as admin on my mobile, I should be able to monitor the entire emergency response process.
+
+### C. Ambulance Driver Mobile Application
+
+Create a separate mobile application with an independent driver interface.
+
+Driver registration must include:
+
+- Name and contact details.
+- Driver identification.
+- Ambulance registration number.
+- Ambulance type.
+- Current availability.
+- Vehicle location.
+- Relevant emergency transport capabilities.
+
+Driver features:
+
+- Secure login.
+- Online / offline availability.
+- Automatic notification of nearby incidents.
+- Display accident location and severity.
+- Display victim information relevant to emergency treatment.
+- Display optimized route to the accident location.
+- Display estimated arrival time.
+- Accept or reject an assignment.
+- If accepting, mark the incident as assigned.
+- Other drivers should immediately see that the incident has already been accepted.
+- Update status: ACCEPTED, EN_ROUTE, ARRIVED, PATIENT_PICKED_UP, and COMPLETED.
+- Share live ambulance location with the backend.
+- Navigate to the victim.
+- View available nearby hospitals.
+- View hospital facilities, equipment, distance, and estimated travel time.
+- Select the appropriate hospital.
+- Send hospital pre-arrival notifications automatically after confirmation.
+- Update the patient transport status.
+
+Avoid assigning multiple ambulances to the same incident unless explicitly required by the admin.
+
+### D. Hospital Management Portal
+
+Create a separate responsive web portal for hospitals.
+
+Hospital registration must include:
+
+- Hospital name.
+- Address.
+- GPS coordinates.
+- Contact details.
+- Emergency department availability.
+- ICU availability.
+- Ventilator availability.
+- Oxygen facilities.
+- Trauma care facilities.
+- Operation theatre availability.
+- Blood bank availability.
+- Other relevant medical equipment.
+- Bed availability.
+- Hospital operating status.
+
+Hospital features:
+
+- Secure hospital authentication.
+- Dashboard showing incoming emergency cases.
+- Automatic notification when an ambulance selects the hospital.
+- Display victim's available medical information.
+- Display incident severity and current patient condition.
+- Display ambulance ETA.
+- Display expected arrival time.
+- Confirm readiness to receive the patient.
+- Update equipment, facilities, and bed availability.
+- Update emergency department availability.
+- Maintain previous incident records.
+- Provide a clear incoming-patient management interface.
+
+Hospital recommendations must be based on actual registered hospital data and available facilities, not just distance.
+
+---
+
+# 4. AUTOMATIC ACCIDENT DETECTION
+
+This is one of the most important modules.
+
+### Future vehicle hardware integration
+
+In the future, a hardware device will be installed in the car or bike.
+
+It may provide:
+
+- Accelerometer readings.
+- Gyroscope readings.
+- Airbag deployment status.
+- Crash sensor readings.
+- Vehicle speed.
+- Additional vehicle telemetry.
+
+The hardware should communicate with the mobile application using Bluetooth.
+
+Design a modular hardware integration architecture that supports:
+
+- Bluetooth Low Energy.
+- Future external vehicle sensor devices.
+- Sensor data validation.
+- Timestamp verification.
+- Device authentication.
+- Communication failure handling.
+
+Do not pretend that actual hardware is connected when it is not.
+
+### Current testing method
+
+Since the physical hardware is not currently available, create a manual sensor testing interface.
+
+I should be able to enter:
+
+- X, Y, Z accelerometer values.
+- X, Y, Z gyroscope values.
+- Vehicle speed.
+- Airbag status: DEPLOYED / NOT_DEPLOYED / UNKNOWN.
+- Crash sensor readings.
+- GPS coordinates.
+- Sensor timestamp.
+
+Provide a simulator with realistic test scenarios:
+
+1. Normal vehicle movement.
+2. Sudden braking.
+3. Minor collision.
+4. Medium-severity collision.
+5. Severe collision.
+6. Airbag deployment.
+7. Invalid sensor data.
+8. GPS unavailable.
+9. Delayed sensor data.
+10. False-positive crash scenario.
+
+### Crash detection logic
+
+Implement a reliable crash detection engine.
+
+Consider:
+
+- Acceleration magnitude.
+- Gyroscope changes.
+- Sudden changes in velocity where available.
+- Vehicle speed.
+- Airbag deployment.
+- Crash sensor values.
+- GPS accuracy.
+- Sensor timestamps.
+
+Do not depend on a single sensor value.
+
+Classify incidents into:
+
+- NORMAL
+- POSSIBLE_CRASH
+- MEDIUM_SEVERITY
+- HIGH_SEVERITY
+- CRITICAL
+- MANUAL_SOS
+- INSUFFICIENT_DATA
+
+Airbag deployment should significantly increase the severity assessment, but missing or unknown airbag data must not automatically mean that no crash occurred.
+
+Include configurable thresholds, sensor validation, confidence scoring, and false-positive handling.
+
+Provide a short cancellation / safety confirmation period for uncertain detections. Critical events must have an appropriately fast emergency escalation path.
+
+---
+
+# 5. AUTOMATIC INCIDENT COMMUNICATION WITH THE CLOUD SERVER
+
+Once a crash is detected:
+
+1. The mobile application should immediately send the validated incident data to the cloud backend.
+2. The backend should create a unique incident ID.
+3. Store the incident in the database.
+4. Record the victim's location.
+5. Determine the incident severity.
+6. Record the sensor readings and detection confidence.
+7. Trigger the emergency response workflow.
+8. Notify the admin dashboard.
+9. Find suitable available ambulances.
+10. Find nearby volunteers.
+11. Begin emergency contact notification according to severity and acknowledgement rules.
+
+The system must not require an admin to manually click a button to begin normal automated processing.
+
+Implement reliable event handling, retries, duplicate prevention, and incident state management.
+
+---
+
+# 6. EMERGENCY CONTACT SMS SYSTEM
+
+This is a critical requirement.
+
+The victim must be able to register emergency contacts in advance.
+
+For a high-severity or critical incident:
+
+- Automatically prepare an emergency message.
+- Include the victim's name and available identification details.
+- Include incident ID.
+- Include GPS coordinates.
+- Include a Google Maps location link.
+- Include severity.
+- Include accident detection time.
+- Include the emergency response status.
+- Send the message to registered emergency contacts.
+- Send the message to the authorized admin/server monitoring device.
+
+### Admin mobile SMS relay
+
+I will use one of my mobile phones as the admin monitoring device.
+
+I want the admin device to:
+
+- Receive emergency incident events.
+- Display emergency messages inside the RescueNet admin application.
+- Show the entire emergency communication history.
+- Show SMS delivery and acknowledgement status where available.
+- Automatically process incoming incident events.
+- Send authorized emergency SMS messages without requiring a manual Send button.
+
+Implement this using a secure, Android-compatible SMS relay architecture.
+
+**Important technical requirements:**
+
+- Investigate Android SMS permissions and Google Play policy restrictions.
+- Do not assume an ordinary Android application can silently read every SMS or send SMS without user authorization.
+- If SMS permissions or default SMS application requirements apply, implement the correct consent-based setup.
+- Prefer a reliable cloud notification/SMS provider where appropriate.
+- Provide an Android SMS relay as an optional supported mechanism if the device and permissions allow it.
+- Never expose private SMS messages belonging to unrelated conversations.
+- Do not store or transmit unrelated personal messages.
+
+### Medium-severity acknowledgement workflow
+
+For medium-risk incidents:
+
+1. Notify the victim and begin a safety acknowledgement countdown.
+2. Allow approximately 60–120 seconds for confirmation.
+3. If the victim confirms they are safe, record the acknowledgement and follow the configured escalation policy.
+4. If no acknowledgement arrives, automatically escalate the incident.
+5. Notify the admin and emergency contacts according to the configured policy.
+6. If the risk increases, escalate immediately without waiting for the countdown.
+
+The acknowledgement mechanism must not delay assistance for a critical crash.
+
+Maintain a complete message and acknowledgement history.
+
+---
+
+# 7. AUTONOMOUS AMBULANCE DISPATCH
+
+This is a core feature.
+
+After an incident is confirmed:
+
+1. Retrieve the victim's accurate GPS location.
+2. Find registered ambulances currently available.
+3. Calculate their road travel times to the accident location.
+4. Consider live traffic conditions where supported.
+5. Identify the most suitable nearby ambulance.
+6. Notify the driver automatically.
+7. Allow the driver to accept or reject the assignment.
+8. If rejected or timed out, automatically offer it to the next suitable ambulance.
+9. Once accepted, lock the assignment to prevent duplicate dispatch.
+10. Continuously update the ambulance location.
+11. Show live ambulance movement to the victim and admin.
+
+If no ambulance is available, notify the admin and show the incident as UNASSIGNED.
+
+Do not create fake ambulance availability or simulated live locations in the production workflow.
+
+---
+
+# 8. ACCURATE LOCATION AND INTELLIGENT ROUTE OPTIMIZATION
+
+Location accuracy is one of the highest priorities.
+
+Use Google Maps Platform as the initial preferred mapping provider, with a configurable API key so that I can add a purchased API key later.
+
+Evaluate and integrate the appropriate services:
+
+- Google Maps SDK.
+- Google Maps Routes API.
+- Places API.
+- Geocoding API where needed.
+- Traffic-aware route calculation.
+
+### Location requirements
+
+- Use device GPS.
+- Request appropriate Android location permissions.
+- Consider location accuracy and timestamp.
+- Reject stale or unreliable GPS fixes.
+- Support location updates.
+- Store coordinates with the incident.
+- Display the actual incident position.
+- Support address and landmark resolution.
+- Show location accuracy to the user and admin.
+- Handle GPS unavailability honestly.
+
+### Route optimization
+
+For ambulance dispatch, prioritize the fastest practical road route, not merely the shortest straight-line distance.
+
+Use:
+
+- Road-network route data.
+- Live traffic information where available.
+- Estimated travel time.
+- Road distance.
+- Road restrictions where supported.
+- Alternative routes.
+
+Implement Dijkstra's algorithm or A* where an appropriate road graph is available and the application needs its own route computation.
+
+However, do not claim that Dijkstra or A* automatically provides live traffic optimization without current traffic-weighted road data.
+
+Use the mapping provider's traffic-aware routing when available.
+
+Display:
+
+- Route polyline.
+- Distance.
+- ETA.
+- Traffic conditions where available.
+- Alternative routes.
+- Navigation destination.
+
+### Hospital routing
+
+When the ambulance driver reaches the victim:
+
+- Retrieve nearby registered hospitals.
+- Match hospital facilities against the patient's available condition information.
+- Check hospital availability.
+- Calculate road distance and traffic-aware ETA.
+- Rank suitable hospitals.
+- Display the reason for each recommendation.
+- Let the ambulance driver select the hospital.
+- Send the hospital a pre-arrival notification.
+- Update the ambulance route and patient transport status.
+
+Never recommend an unverified hospital as having a facility that it has not registered or confirmed.
+
+If no suitable hospital data is available, clearly report that limitation and allow the driver to use professional judgement.
+
+---
+
+# 9. RESCUEMESH — VOLUNTEER NETWORK
+
+Create a volunteer assistance system.
+
+The objective is to find nearby people who can reach the accident location and provide appropriate assistance before the ambulance arrives.
+
+Features:
+
+- Volunteer registration.
+- Volunteer availability.
+- Volunteer location sharing with consent.
+- Nearby volunteer discovery.
+- Distance and estimated arrival calculation.
+- Automatic emergency assistance notifications.
+- Accept / reject assistance requests.
+- Volunteer assignment tracking.
+- Incident-specific communication.
+- Volunteer arrival confirmation.
+- Volunteer completion status.
+
+### Offline communication
+
+Design RescueMesh to support future:
+
+- Bluetooth Low Energy.
+- Wi-Fi Direct.
+- Store-and-forward communication.
+- Encrypted message exchange.
+- Message acknowledgement.
+- Duplicate prevention.
+- Retry and expiry handling.
+
+Do not claim that a cloud-connected phone automatically forms a working mesh network.
+
+For the current implementation, build and test the available online volunteer discovery workflow and a clearly labelled mesh simulator. Implement actual device-to-device transport only when the required Android APIs and hardware are integrated and tested.
+
+Volunteer instructions must be limited to safe, appropriate first-aid support. Volunteers must not be represented as trained medical professionals unless their qualifications are verified.
+
+---
+
+# 10. AI FIRST AID GUARDIAN
+
+Integrate Gemini API through a secure backend service.
+
+The victim or volunteer should be able to enter the patient's current condition in Tamil or English.
+
+Examples:
+
+- Is the victim conscious?
+- Is the victim breathing normally?
+- Is there visible bleeding?
+- Is the victim responding?
+- Is the victim trapped?
+- Is there suspected neck or spinal injury?
+
+The system should:
+
+1. Accept the user's language.
+2. Understand the reported situation.
+3. Convert the report into a structured patient-condition summary.
+4. Provide appropriate basic first-aid guidance.
+5. Display emergency warnings.
+6. Forward the structured report to the ambulance driver.
+7. Forward relevant information to the selected hospital.
+8. Maintain an incident history.
+
+### AI safety requirements
+
+- Use simple, understandable language.
+- Support Tamil and English initially.
+- Keep translation separate from medical decision-making.
+- Do not invent patient information.
+- Do not diagnose the patient.
+- Do not recommend dangerous treatment.
+- Do not delay emergency calls or ambulance dispatch while waiting for Gemini.
+- Provide safe fallback instructions when Gemini is unavailable.
+- Make clear that AI guidance is not a substitute for professional medical care.
+
+Gemini API keys must remain on the backend and must never be exposed in Flutter or frontend source code.
+
+---
+
+# 11. CLOUD DATABASE AND RECORD MANAGEMENT
+
+Implement a secure central cloud backend.
+
+Maintain records for:
+
+- Users.
+- Medical profiles.
+- Emergency contacts.
+- Ambulance drivers.
+- Ambulances.
+- Hospitals.
+- Hospital equipment and facilities.
+- Volunteers.
+- Incidents.
+- Sensor readings.
+- Incident locations.
+- Severity assessments.
+- Ambulance assignments.
+- Hospital selections.
+- First-aid reports.
+- Notifications.
+- SMS delivery status.
+- Acknowledgements.
+- Audit logs.
+
+Use a properly designed relational database with:
+
+- Primary keys.
+- Foreign keys.
+- Indexes.
+- Validation.
+- Transactions.
+- Timestamps.
+- Soft deletion or controlled deletion where appropriate.
+
+Use a cloud-hosted database for persistent multi-device access.
+
+The admin phone must not be required to stay online for the backend to continue processing incidents.
+
+Implement database backup, recovery, and secure access controls.
+
+---
+
+# 12. AUTONOMOUS INCIDENT LIFECYCLE
+
+Implement a clear incident state machine.
+
+Suggested lifecycle:
+
+DETECTED
+→ VALIDATING
+→ CONFIRMED
+→ INCIDENT_CREATED
+→ ADMIN_NOTIFIED
+→ CONTACTS_NOTIFIED
+→ AMBULANCE_SEARCHING
+→ AMBULANCE_ASSIGNED
+→ AMBULANCE_EN_ROUTE
+→ AMBULANCE_ARRIVED
+→ PATIENT_ASSESSMENT
+→ HOSPITAL_RECOMMENDED
+→ HOSPITAL_SELECTED
+→ HOSPITAL_NOTIFIED
+→ PATIENT_IN_TRANSIT
+→ HOSPITAL_ARRIVED
+→ INCIDENT_COMPLETED
+
+Additional states:
+
+- CANCELLED
+- FALSE_ALARM
+- UNASSIGNED
+- ESCALATED
+- FAILED
+- WAITING_FOR_ACKNOWLEDGEMENT
+
+Every transition must be validated and recorded.
+
+The system should automatically execute the next eligible action after each successful event.
+
+Human approval must remain available for decisions requiring judgement, including assignment acceptance, hospital selection, and volunteer participation.
+
+---
+
+# 13. USER INTERFACE AND DESIGN
+
+Create different UI designs for each role.
+
+### Victim app
+
+- Simple emergency-focused interface.
+- Large SOS button.
+- Clear crash detection status.
+- First-aid assistance.
+- Emergency contact management.
+- Live ambulance tracking.
+- Incident status timeline.
+
+### Admin app
+
+- Emergency command dashboard.
+- Active incident map.
+- Incident severity indicators.
+- Ambulance tracking.
+- Hospital and volunteer status.
+- SMS and notification logs.
+- System health.
+- Incident history.
+- Administrative management.
+
+### Ambulance driver app
+
+- Driver dashboard.
+- Availability toggle.
+- Incoming emergency assignments.
+- Navigation and live map.
+- Victim details.
+- Hospital recommendations.
+- Patient transport status.
+
+### Hospital portal
+
+- Professional responsive web design.
+- Hospital facility management.
+- Incoming emergency dashboard.
+- Patient pre-arrival information.
+- Bed and equipment availability.
+- Incident history.
+
+All interfaces must be responsive, accessible, consistent, and functional.
+
+Do not create buttons that do nothing.
+
+Every visible action must be connected to a real application function or explicitly labelled as unavailable.
+
+---
+
+# 14. SECURITY AND PRIVACY
+
+Implement:
+
+- JWT authentication.
+- Role-based access control.
+- Secure password hashing.
+- Refresh-token handling.
+- API validation.
+- Rate limiting.
+- Organization isolation.
+- Secure storage of secrets.
+- HTTPS for production.
+- Encryption of sensitive data.
+- Audit logs.
+- User consent for location sharing.
+- Permission-based access to medical records.
+- Secure incident communication.
+
+Only authorized administrators can delete or deactivate users, drivers, and hospitals.
+
+Hospitals must only access the patient information necessary for an assigned emergency.
+
+Ambulance drivers must only access incident information relevant to their assignments.
+
+Volunteers must only receive the information necessary to assist with their accepted request.
+
+---
+
+# 15. API AND REAL-TIME INTEGRATION
+
+All applications must communicate through the same backend.
+
+Implement proper APIs for:
+
+- Authentication.
+- User profiles.
+- Medical records.
+- Emergency contacts.
+- Sensor data.
+- Crash detection.
+- Incident management.
+- Ambulance discovery.
+- Ambulance assignments.
+- Live location updates.
+- Hospital management.
+- Hospital recommendations.
+- Volunteer discovery.
+- First-aid reports.
+- Notifications.
+- SMS relay.
+- Admin monitoring.
+- Incident history.
+
+Use WebSockets or an equivalent real-time mechanism for:
+
+- New incident events.
+- Ambulance status.
+- Live locations.
+- Volunteer responses.
+- Hospital acknowledgements.
+- Admin monitoring.
+
+Use reliable polling as a fallback.
+
+All clients must reflect backend state rather than maintaining separate, inconsistent local versions of incident status.
+
+---
+
+# 16. TESTING SCENARIO — THREE MOBILE PHONES AND ONE HOSPITAL PORTAL
+
+This is how I will test the final application.
+
+### Device 1: Admin / Server Mobile
+
+- Install the RescueNet Admin application.
+- Log in using administrator credentials.
+- Monitor all active incidents.
+- Receive emergency notifications.
+- View the incident lifecycle.
+- View emergency message history.
+- Monitor ambulance assignments and hospital notifications.
+
+### Device 2: Victim Mobile
+
+- Install the public RescueNet application.
+- Register a user.
+- Add emergency contacts.
+- Enter medical details.
+- Enable GPS.
+- Enter manual sensor readings.
+- Simulate an accident.
+- Verify that the incident is detected.
+- Verify that the backend receives the incident.
+- Verify that emergency contacts are notified according to severity.
+- View the assigned ambulance and ETA.
+- Test first-aid assistance.
+
+### Device 3: Ambulance Driver Mobile
+
+- Install the Ambulance Driver application.
+- Register and log in.
+- Set availability to ONLINE.
+- Receive an emergency assignment.
+- Accept the assignment.
+- View the accident location.
+- Follow the optimized route.
+- Update arrival status.
+- View nearby hospitals.
+- Select a suitable hospital.
+- Verify hospital notification.
+
+### Device 4: Hospital Portal
+
+- Log in as a registered hospital.
+- Configure equipment and available facilities.
+- Receive the incoming-patient notification.
+- View the patient summary.
+- Confirm hospital readiness.
+- Update the incident status.
+
+### Complete end-to-end test
+
+Simulate a severe accident from Device 2.
+
+Verify this entire workflow:
+
+Victim sensor input
+→ Crash detection
+→ Cloud backend
+→ Incident creation
+→ Admin notification
+→ Emergency contact notification
+→ Nearby ambulance discovery
+→ Driver notification
+→ Driver acceptance
+→ Route calculation
+→ Volunteer discovery
+→ First-aid assistance
+→ Ambulance arrival
+→ Patient assessment
+→ Hospital recommendation
+→ Driver hospital selection
+→ Hospital notification
+→ Hospital acknowledgement
+→ Patient arrival
+→ Incident completion
+→ Cloud record persistence.
+
+Every step must be verifiable through application screens, backend logs, database records, or message delivery evidence.
+
+---
+
+# 17. GOOGLE MAPS AND GEMINI CONFIGURATION
+
+Prepare the project for future API key configuration.
+
+Use environment variables and secure backend configuration.
+
+Provide:
+
+- `.env.example`
+- Google Maps API configuration instructions.
+- Gemini API configuration instructions.
+- Required Google Cloud API list.
+- API key restriction instructions.
+- Usage and billing warnings.
+- Fallback behavior when APIs are unavailable.
+
+Do not hardcode keys.
+
+Do not claim live Google Maps traffic routing or live Gemini responses unless they have actually been tested.
+
+The application must remain usable for core emergency workflows even when optional AI or map services are unavailable.
+
+---
+
+# 18. DEVELOPMENT AND EXECUTION REQUIREMENTS
+
+Before modifying the project:
+
+1. Inspect the complete existing repository.
+2. Identify the actual frontend, backend, mobile applications, portals, and database.
+3. Inspect existing implementations.
+4. Identify incomplete features.
+5. Identify duplicate implementations.
+6. Identify broken API connections.
+7. Identify security weaknesses.
+8. Create a development and integration plan.
+
+Then implement the changes in manageable phases.
+
+Do not overwrite working files blindly.
+
+Do not remove existing working functionality.
+
+Do not use mock data in production workflows.
+
+Clearly separate:
+
+- REAL IMPLEMENTATION
+- SIMULATED IMPLEMENTATION
+- FUTURE HARDWARE INTEGRATION
+- BLOCKED BY EXTERNAL CONFIGURATION
+
+Every simulated feature must be visibly labelled as simulated.
+
+---
+
+# 19. FINAL QUALITY ASSURANCE
+
+Perform actual tests, not just code inspection.
+
+Test:
+
+- Backend unit tests.
+- Backend API integration tests.
+- Authentication and RBAC.
+- Flutter static analysis.
+- Flutter widget tests.
+- Android build.
+- React/portal type checking.
+- React/portal production builds.
+- WebSocket connections.
+- Database persistence.
+- Incident state transitions.
+- Sensor validation.
+- Crash classification.
+- Duplicate incident prevention.
+- Ambulance assignment.
+- Location updates.
+- Route calculations.
+- Hospital recommendations.
+- Volunteer workflows.
+- First-aid fallback.
+- SMS integration.
+- Offline and reconnection behavior.
+- Multi-device integration.
+
+Test all important user interactions.
+
+Verify that every button, form, navigation item, status update, and notification performs its intended function.
+
+Do not report a feature as working merely because its code exists or its build succeeds.
+
+---
+
+# 20. FINAL DELIVERABLES
+
+I expect:
+
+1. Complete working RescueNet public mobile application.
+2. Complete working Admin / Server monitoring mobile application.
+3. Complete working Ambulance Driver mobile application.
+4. Complete working Hospital Management Portal.
+5. Integrated cloud backend.
+6. Persistent cloud database.
+7. Autonomous incident processing.
+8. Crash detection and sensor simulator.
+9. Emergency contact notification system.
+10. Ambulance dispatch and tracking.
+11. Traffic-aware route calculation.
+12. Hospital recommendation system.
+13. Volunteer discovery and assistance.
+14. AI First Aid Guardian.
+15. Secure authentication and role-based access.
+16. Complete API documentation.
+17. Database documentation.
+18. Environment configuration guide.
+19. Android APKs for the mobile applications.
+20. Deployment instructions.
+21. Complete testing report.
+22. Known limitations and future hardware integration guide.
+
+---
+
+# 21. NON-NEGOTIABLE DEVELOPMENT RULES
+
+- Do not compromise existing project features.
+- Do not remove working functionality.
+- Do not create UI-only features.
+- Do not use fake success messages.
+- Do not claim an SMS was delivered without delivery evidence.
+- Do not claim an ambulance was dispatched without a real assignment.
+- Do not claim a hospital is available without current registered availability data.
+- Do not claim GPS is accurate without checking its accuracy and freshness.
+- Do not claim live traffic routing when using straight-line distance.
+- Do not claim physical mesh networking without real device-to-device testing.
+- Do not expose API keys.
+- Do not make emergency dispatch dependent on Gemini.
+- Do not delay critical emergency handling for a safety countdown.
+- Do not make the admin phone the only backend server.
+- Do not leave unfinished buttons or disconnected screens.
+- Do not stop after generating code or passing build checks.
+
+If an external API, Android permission, hardware component, or paid service prevents a feature from working, explain the exact limitation and implement the best valid fallback.
+
+### FINAL INSTRUCTION
+
+Treat RescueNet AI as a complete multi-device emergency response engineering project.
+
+Prioritize, in this order:
+
+1. Accurate accident detection.
+2. Accurate GPS location.
+3. Reliable incident communication.
+4. Autonomous emergency escalation.
+5. Correct ambulance assignment.
+6. Fast and accurate ambulance routing.
+7. Correct hospital recommendations.
+8. Volunteer and first-aid coordination.
+9. Cloud persistence and admin monitoring.
+10. Security, reliability, and usability.
+
+Start by auditing the existing repository. Present the actual project status and an implementation plan. Then implement, integrate, and test the features systematically.
+
+The final goal is to install the applications on separate Android phones, run the hospital portal on a computer, simulate an accident, and observe the entire emergency response workflow operating across all devices with real backend communication.
+
+**Do not declare the project complete until the end-to-end multi-device workflow has been tested and the remaining limitations have been documented honestly.**
