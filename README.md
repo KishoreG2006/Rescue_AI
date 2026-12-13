@@ -23,16 +23,24 @@
 
 ---
 
-## 🎬 Interactive Demo Video Walkthrough Guide
+## 🎬 Interactive Animated Demo Video with English Voiceover
 
-RescueNet AI features a built-in **Interactive Demo Video Guide** that starts automatically on first launch and can be opened anytime via the red **"Demo Video Guide"** button in the top navigation bar.
+RescueNet AI includes a built-in **Animated Video Walkthrough Guide** equipped with **crystal-clear English voiceover narration** that starts playing automatically upon launch and guides users through all core features step-by-step.
 
-The interactive walkthrough features 5 guided chapters demonstrating every core feature:
-1. **CrashSense & Public SOS:** 7-tier sensor impact evaluation, 60-second safety countdown, and bilingual FirstAid Guardian / Tamil translation.
-2. **SafeRoute & Ambulance Driver:** Real-road OSRM / Google Maps directions and ETA hospital ranking.
-3. **Command Centre & AI Intelligence:** Unified live map grid, RescueIQ briefs, and TraumaBridge SBAR clinical handovers.
-4. **TraumaReady Hospital Portal:** ICU capacity tracking, ED status (`OPEN` / `BUSY` / `DIVERT`), and incoming ambulance stream.
-5. **RescueMesh & PWA Mobile:** AES-256-GCM local encrypted offline queue and native mobile home screen installation.
+```html
+<!-- Example HTML5 MP4 Video Embed (Supported in GitHub markdown viewers & web hosts) -->
+<video controls autoplay muted playsinline width="100%" poster="src/assets/images/rescuenet_hero_banner_1797179970012.jpg">
+  <source src="https://ais-pre-aczpkxizycnmafwckz3fgx-893555657939.asia-east1.run.app/assets/rescuenet_demo_walkthrough.mp4" type="video/mp4">
+  Your browser does not support the video tag. Experience the live interactive video guide directly in the app.
+</video>
+```
+
+### Walkthrough Chapters & Voiceover Script:
+1. **Chapter 1: CrashSense & Public SOS** — Voiceover narrates 7-tier sensor impact evaluation, 60-second safety countdown, and bilingual FirstAid Guardian / Tamil translation.
+2. **Chapter 2: SafeRoute & Ambulance Driver** — Voiceover explains real-road OSRM / Google Maps routing and hospital ETA ranking.
+3. **Chapter 3: Command Centre & AI Intelligence** — Voiceover walks through live dispatch grid, RescueIQ briefs, and TraumaBridge SBAR handovers.
+4. **Chapter 4: TraumaReady Hospital Portal** — Voiceover covers ICU capacity updates, ED status (`OPEN` / `BUSY` / `DIVERT`), and incoming ambulance tracking.
+5. **Chapter 5: RescueMesh & PWA Mobile** — Voiceover demonstrates AES-256-GCM local encrypted offline queue and mobile PWA home screen installation.
 
 ## Why RescueNet AI?
 

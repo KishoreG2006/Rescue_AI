@@ -158,7 +158,30 @@ export const DemoWalkthroughModal: React.FC<DemoWalkthroughModalProps> = ({
     if (isOpen) {
       setIsPlaying(true);
     }
+    return () => {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
   }, [isOpen]);
+
+  // English Voiceover Narration
+  useEffect(() => {
+    if (!isOpen || !isPlaying || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const narrationText = `Chapter ${currentChapterIdx + 1}: ${chapter.title}. ${chapter.description}`;
+    const utterance = new SpeechSynthesisUtterance(narrationText);
+    utterance.rate = 1.05;
+    utterance.pitch = 1.0;
+    utterance.lang = 'en-US';
+    window.speechSynthesis.speak(utterance);
+
+    return () => {
+      window.speechSynthesis.cancel();
+    };
+  }, [isOpen, isPlaying, currentChapterIdx, chapter]);
 
   // Auto-advance demo playback when playing
   useEffect(() => {
@@ -176,7 +199,7 @@ export const DemoWalkthroughModal: React.FC<DemoWalkthroughModalProps> = ({
         }
         return prev + 2;
       });
-    }, 150);
+    }, 180);
     return () => clearInterval(interval);
   }, [isOpen, isPlaying, currentChapterIdx]);
 
