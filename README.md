@@ -17,7 +17,7 @@
 
 **From impact detection to trauma bay handover — unified in one live, installable web & mobile platform.**
 
-[Live Published App](https://ais-pre-aczpkxizycnmafwckz3fgx-893555657939.asia-east1.run.app) · [Interactive Demo Video Guide](#-interactive-demo-video-walkthrough-guide) · [How Anyone Can Use It](#-how-anyone-can-use-rescuenet-ai) · [Free API Keys Guide](#-free-api-keys--zero-cost-setup) · [7 Portals](#-seven-role-based-portals)
+[Live Published App](https://ais-dev-aczpkxizycnmafwckz3fgx-893555657939.asia-east1.run.app) · [Interactive Demo Video Guide](#-interactive-demo-video-walkthrough-guide) · [How Anyone Can Use It](#-how-anyone-can-use-rescuenet-ai) · [Free API Keys Guide](#-free-api-keys--zero-cost-setup) · [7 Portals](#-seven-role-based-portals)
 
 </div>
 
@@ -27,9 +27,9 @@
 
 > **Note on Markdown Video Playback:** Standard Markdown files (`.md`) rendered on GitHub or static file viewers cannot execute dynamic JavaScript or interactive web simulations. Because of this, the **Interactive Animated Video Guide with English Voiceover** runs live inside the application.
 
-[![Watch Interactive Video Guide with English Voiceover](src/assets/images/rescuenet_hero_banner_1797179970012.jpg)](https://ais-pre-aczpkxizycnmafwckz3fgx-893555657939.asia-east1.run.app)
+[![Watch Interactive Video Guide with English Voiceover](src/assets/images/rescuenet_hero_banner_1797179970012.jpg)](https://ais-dev-aczpkxizycnmafwckz3fgx-893555657939.asia-east1.run.app)
 
-👉 **[Click Here to Open the Live App & Play the Video Guide Instantly](https://ais-pre-aczpkxizycnmafwckz3fgx-893555657939.asia-east1.run.app)** *(The animated walkthrough video with English voiceover starts playing automatically upon opening!)*
+👉 **[Click Here to Open the Live App & Play the Video Guide Instantly](https://ais-dev-aczpkxizycnmafwckz3fgx-893555657939.asia-east1.run.app)** *(The animated walkthrough video with English voiceover starts playing automatically upon opening!)*
 
 ### Walkthrough Chapters & Voiceover Script:
 1. **Chapter 1: CrashSense & Public SOS** — Voiceover narrates 7-tier sensor impact evaluation, 60-second safety countdown, and bilingual FirstAid Guardian / Tamil translation.
