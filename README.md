@@ -17,11 +17,22 @@
 
 **From impact detection to trauma bay handover — unified in one live, installable web & mobile platform.**
 
-[Live Published App](https://ais-pre-aczpkxizycnmafwckz3fgx-893555657939.asia-east1.run.app) · [How Anyone Can Use It](#-how-anyone-can-use-rescuenet-ai) · [Free API Keys Guide](#-free-api-keys--zero-cost-setup) · [7 Portals](#-seven-role-based-portals) · [Architecture](#-core-engines--architecture)
+[Live Published App](https://ais-pre-aczpkxizycnmafwckz3fgx-893555657939.asia-east1.run.app) · [Interactive Demo Video Guide](#-interactive-demo-video-walkthrough-guide) · [How Anyone Can Use It](#-how-anyone-can-use-rescuenet-ai) · [Free API Keys Guide](#-free-api-keys--zero-cost-setup) · [7 Portals](#-seven-role-based-portals)
 
 </div>
 
 ---
+
+## 🎬 Interactive Demo Video Walkthrough Guide
+
+RescueNet AI features a built-in **Interactive Demo Video Guide** that starts automatically on first launch and can be opened anytime via the red **"Demo Video Guide"** button in the top navigation bar.
+
+The interactive walkthrough features 5 guided chapters demonstrating every core feature:
+1. **CrashSense & Public SOS:** 7-tier sensor impact evaluation, 60-second safety countdown, and bilingual FirstAid Guardian / Tamil translation.
+2. **SafeRoute & Ambulance Driver:** Real-road OSRM / Google Maps directions and ETA hospital ranking.
+3. **Command Centre & AI Intelligence:** Unified live map grid, RescueIQ briefs, and TraumaBridge SBAR clinical handovers.
+4. **TraumaReady Hospital Portal:** ICU capacity tracking, ED status (`OPEN` / `BUSY` / `DIVERT`), and incoming ambulance stream.
+5. **RescueMesh & PWA Mobile:** AES-256-GCM local encrypted offline queue and native mobile home screen installation.
 
 ## Why RescueNet AI?
 

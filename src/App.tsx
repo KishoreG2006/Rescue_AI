@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Building2,
+  FileVideo,
   FlaskConical,
   HeartHandshake,
   Hospital as HospitalIcon,
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react';
 import { AdminPortal } from './components/AdminPortal';
 import { CommandCentrePortal } from './components/CommandCentrePortal';
+import { DemoWalkthroughModal } from './components/DemoWalkthroughModal';
 import { DriverPortal } from './components/DriverPortal';
 import { HospitalPortal } from './components/HospitalPortal';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -113,6 +115,7 @@ export function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapStatus | null>(null);
   const [session, setSession] = useState<AuthSession | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [demoModalOpen, setDemoModalOpen] = useState(true);
 
   // Sign-in / Register / First-run Bootstrap forms (fresh empty defaults)
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
@@ -850,6 +853,14 @@ export function App() {
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setDemoModalOpen(true)}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-red-600 px-3 py-2 text-xs font-medium text-white hover:bg-red-500 shadow-sm"
+            >
+              <FileVideo className="h-3.5 w-3.5 animate-pulse" />
+              Demo Video Guide
+            </button>
             <PWAInstallButton />
             <button
               type="button"
@@ -1183,6 +1194,11 @@ export function App() {
           </div>
         </div>
       )}
+      <DemoWalkthroughModal
+        isOpen={demoModalOpen}
+        onClose={() => setDemoModalOpen(false)}
+        onJumpToPortal={(p) => setPortal(p)}
+      />
     </div>
   );
 }
