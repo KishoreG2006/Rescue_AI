@@ -208,6 +208,19 @@ Every API route enforces JWT verification, role permissions, and organization te
 
 ---
 
+## Future Enhancements & Roadmap
+
+RescueNet AI is continually evolving to bridge the gap between emergency services and cutting-edge technology. The planned roadmap includes:
+
+1. **BLE & LoRa Peer-to-Peer Mesh Relay:** Extending `RescueMesh` beyond browser `localStorage` to allow disconnected smartphones in cellular dead zones to relay AES-256 encrypted SOS emergency packets peer-to-peer via Bluetooth Low Energy (BLE) and LoRa radios.
+2. **Wearable & OBD-II Hardware Integration:** Direct native SDK bindings for Apple Watch, WearOS, and vehicle OBD-II dongles to capture high-G impact metrics, roll-overs, and biometric heart-rate spikes automatically in the background.
+3. **Gemini Live Audio/Video Multimodal Streaming:** Integrating the Gemini Live API for real-time bidirectional voice and video streaming, allowing bystanders or paramedics to stream camera feeds directly to the Command Centre and Gemini AI triage engine.
+4. **Smart City Traffic Light Corridor Preemption:** Integration with municipal IoT traffic control systems to automatically trigger green lights along the `SafeRoute` ambulance corridor, shaving critical minutes off transport times.
+5. **Predictive Accident Hotspot Heatmaps:** Machine learning analysis of historical crash records, road geometry, weather feeds, and time-of-day traffic patterns to proactively position ambulance fleets in high-risk zones before collisions occur.
+6. **Multi-Language Voice Dispatch & IVR Integration:** Expanding the bilingual English-Tamil voice assistant to support regional emergency voice call-ins and automated Interactive Voice Response (IVR) callbacks.
+
+---
+
 ## Safety & Academic Boundary Notice
 
 RescueNet AI is an engineering prototype built to demonstrate end-to-end road accident detection, offline message resilience, AI-assisted first-aid guidance, and multi-portal emergency coordination. It is **not** a certified medical device or official 108/112/911 dispatch replacement. AI-generated first-aid guidance is informational support only and must never replace qualified clinicians or emergency services.
