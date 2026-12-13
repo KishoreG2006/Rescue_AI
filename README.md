@@ -17,26 +17,122 @@
 
 **From impact detection to trauma bay handover — unified in one live, installable web & mobile platform.**
 
-[Live Published App](https://ais-dev-aczpkxizycnmafwckz3fgx-893555657939.asia-east1.run.app) · [Interactive Demo Video Guide](#-interactive-demo-video-walkthrough-guide) · [How Anyone Can Use It](#-how-anyone-can-use-rescuenet-ai) · [Free API Keys Guide](#-free-api-keys--zero-cost-setup) · [7 Portals](#-seven-role-based-portals)
+[Live App](https://ais-dev-aczpkxizycnmafwckz3fgx-893555657939.asia-east1.run.app) · [Complete User Guide](#-complete-user--onboarding-guide) · [Free API Keys Guide](#-free-api-keys--zero-cost-setup) · [7 Portals](#-seven-role-based-portals) · [Architecture](#-core-engines--architecture)
 
 </div>
 
 ---
 
-## 🎬 Interactive Animated Demo Video with English Voiceover
+## 📖 Complete User & Onboarding Guide
 
-> **Note on Markdown Video Playback:** Standard Markdown files (`.md`) rendered on GitHub or static file viewers cannot execute dynamic JavaScript or interactive web simulations. Because of this, the **Interactive Animated Video Guide with English Voiceover** runs live inside the application.
+Welcome to **RescueNet AI**. Whether you are a **Public User**, **Volunteer Responder**, **Ambulance Driver**, **Hospital Clinician**, or **Emergency Dispatcher**, this guide walks you through every stage from initial sign-in to mastering all features and buttons across the platform.
 
-[![Watch Interactive Video Guide with English Voiceover](src/assets/images/rescuenet_hero_banner_1797179970012.jpg)](https://ais-dev-aczpkxizycnmafwckz3fgx-893555657939.asia-east1.run.app)
+### Table of Contents
+1. [Getting Started: Login & Account Registration](#1-getting-started-login--account-registration)
+2. [Portal 1: Public Responder & CrashSense SOS](#2-portal-1-public-responder--crashsense-sos)
+3. [Portal 2: Ambulance Driver & SafeRoute Navigation](#3-portal-2-ambulance-driver--saferoute-navigation)
+4. [Portal 3: TraumaReady Hospital Portal & Bed Management](#4-portal-3-traumaready-hospital-portal--bed-management)
+5. [Portal 4: Command Centre & AI Intelligence Dispatch](#5-portal-4-command-centre--ai-intelligence-dispatch)
+6. [Portal 5: Volunteer Network & Admin Tenants](#6-portal-5-volunteer-network--admin-tenants)
+7. [RescueMesh Offline Resilience & Mobile PWA Installation](#7-rescuemesh-offline-resilience--mobile-pwa-installation)
 
-👉 **[Click Here to Open the Live App & Play the Video Guide Instantly](https://ais-dev-aczpkxizycnmafwckz3fgx-893555657939.asia-east1.run.app)** *(The animated walkthrough video with English voiceover starts playing automatically upon opening!)*
+---
 
-### Walkthrough Chapters & Voiceover Script:
-1. **Chapter 1: CrashSense & Public SOS** — Voiceover narrates 7-tier sensor impact evaluation, 60-second safety countdown, and bilingual FirstAid Guardian / Tamil translation.
-2. **Chapter 2: SafeRoute & Ambulance Driver** — Voiceover explains real-road OSRM / Google Maps routing and hospital ETA ranking.
-3. **Chapter 3: Command Centre & AI Intelligence** — Voiceover walks through live dispatch grid, RescueIQ briefs, and TraumaBridge SBAR handovers.
-4. **Chapter 4: TraumaReady Hospital Portal** — Voiceover covers ICU capacity updates, ED status (`OPEN` / `BUSY` / `DIVERT`), and incoming ambulance tracking.
-5. **Chapter 5: RescueMesh & PWA Mobile** — Voiceover demonstrates AES-256-GCM local encrypted offline queue and mobile PWA home screen installation.
+### 1. Getting Started: Login & Account Registration
+
+When you first open RescueNet AI, the platform initializes with a clean multi-tenant database.
+
+#### Step-by-Step Instructions:
+1. **First-Run Administrator Bootstrap:** 
+   - If no administrator account exists, fill in your **Organization Name**, **Operating Region**, **Admin Name**, **Admin Email**, and **Password** to claim `SUPER_ADMIN` access.
+2. **Account Sign In:**
+   - If your organization is already set up, enter your registered email and password in the **Sign In** tab.
+3. **Account Registration:**
+   - Click **Create Account** to register as a **Public User**, **Volunteer**, **Ambulance Driver**, or **Hospital Clinician** under your organization.
+
+<p align="center">
+  <img src="src/assets/images/rescuenet_portals_overview_1797179970137.jpg" alt="RescueNet AI Ecosystem Overview" width="100%" />
+</p>
+
+---
+
+### 2. Portal 1: Public Responder & CrashSense SOS
+
+Designed for citizens, witnesses, and victims during a road collision or medical emergency.
+
+#### Key Buttons & Features:
+- **Manual SOS Button:** Press and hold for 3 seconds to instantly broadcast an emergency SOS alert with your device GPS coordinates to nearby ambulances and command dispatchers.
+- **CrashSense Impact Testing Lab:** Select from 7 severity tiers (Low, Moderate, Severe Vehicle Crash, Extreme) to simulate automatic accelerometer/gyroscope crash detection.
+- **60-Second Safety Countdown:** When a crash is detected, a 60-second countdown timer begins with alert chimes. If you are safe, tap **"I Am Safe / Cancel"** to dismiss false alarms before dispatch triggers.
+- **FirstAid Guardian AI:** Enter symptoms or injury details in English or Tamil to receive instant first-aid action lists and safety warnings.
+
+<p align="center">
+  <img src="src/assets/images/rescuenet_public_sos_screen_1797183467449.jpg" alt="Public Responder SOS UI Screen" width="100%" />
+</p>
+
+---
+
+### 3. Portal 2: Ambulance Driver & SafeRoute Navigation
+
+Built for paramedics and ambulance drivers handling emergency transport.
+
+#### Key Buttons & Features:
+- **Assigned Incidents Table:** View incoming emergency retrieval tasks dispatched by the command center.
+- **SafeRoute Hospital Recommendations:** Displays optimal receiving hospitals ranked by real-road travel ETA (via OSRM or Google Maps Routes API) and available trauma bays/ICU beds.
+- **Status Progression Buttons:** 
+  - Click **"Mark Dispatched"** when leaving the station.
+  - Click **"Arrived on Scene"** upon reaching the patient.
+  - Click **"Transporting to Hospital"** when en route to the trauma center.
+  - Click **"Arrived at Hospital"** upon safe handover.
+
+---
+
+### 4. Portal 3: TraumaReady Hospital Portal & Bed Management
+
+Built for hospital clinicians, ER doctors, and bed managers.
+
+#### Key Buttons & Features:
+- **Incoming Ambulance Stream:** Real-time list of inbound ambulances with live ETA countdowns and trauma bay assignments.
+- **Capacity Counters:** Update ICU beds, trauma bays, ventilators, and blood bank stock counts instantly.
+- **ED Diversion Toggle:** Switch your Emergency Department status between **`OPEN`**, **`BUSY`**, and **`DIVERTED`** to help dispatchers route ambulances to available facilities.
+- **SBAR Clinical Handover:** Review and acknowledge structured Situation-Background-Assessment-Recommendation clinical briefs sent by paramedics.
+
+<p align="center">
+  <img src="src/assets/images/rescuenet_hospital_portal_screen_1797183445179.jpg" alt="Hospital Portal UI Screen" width="100%" />
+</p>
+
+---
+
+### 5. Portal 4: Command Centre & AI Intelligence Dispatch
+
+Built for emergency dispatchers and operations controllers.
+
+#### Key Buttons & Features:
+- **Interactive Google Maps Grid:** Real-world map displaying active accident incident pins, moving ambulance units, and hospital readiness markers.
+- **Autonomous Orchestrator Timeline:** Step-by-step visual timeline tracking incident dispatch, driver acceptance, arrival, and hospital transport.
+- **RescueIQ AI Briefs:** Instant AI-synthesized summaries of multi-vehicle collisions, road blockages, and casualty counts.
+
+<p align="center">
+  <img src="src/assets/images/rescuenet_command_centre_screen_1797183457397.jpg" alt="Command Centre UI Screen" width="100%" />
+</p>
+
+---
+
+### 6. Portal 5: Volunteer Network & Admin Tenants
+
+- **Volunteer Portal:** Consent-gated GPS discovery allowing certified first responders to accept proximity-based emergency alerts and assist victims before ambulance arrival.
+- **Admin Portal:** Live 10-second system monitor, multi-organization tenant provisioning, 8-role RBAC security matrix viewer, and audit logs.
+
+---
+
+### 7. RescueMesh Offline Resilience & Mobile PWA Installation
+
+- **RescueMesh Offline Queue:** When cellular signal is lost, SOS emergency payloads are encrypted client-side using **Web Crypto AES-256-GCM** and saved persistently in browser storage, auto-syncing when connectivity returns.
+- **Mobile PWA Installation:** 
+  - **Android (Chrome/Edge):** Tap the **Install App** button in the header or browser menu (*Add to Home screen*).
+  - **iOS (Safari):** Tap **Share** → **Add to Home Screen** to run RescueNet AI as a native full-screen mobile app.
+
+---
 
 ## Why RescueNet AI?
 
@@ -51,10 +147,6 @@ Every minute lost between a road collision and definitive trauma care dramatical
 
 ## Seven Role-Based Portals
 
-<p align="center">
-  <img src="src/assets/images/rescuenet_portals_overview_1797179970137.jpg" alt="RescueNet AI Multi-Portal Dashboard Showcase" width="100%" />
-</p>
-
 | Portal | Primary Users | Core Capabilities |
 | :--- | :--- | :--- |
 | **1. Hospital Portal (`TraumaReady`)** | Clinicians, Bed Managers | Live incoming ambulance & ETA stream, ICU / trauma bay / ventilator / blood bank capacity updates, ED diversion status (`OPEN`, `BUSY`, `DIVERT`), SBAR handover acknowledgment, and self-service hospital registration. |
@@ -64,28 +156,6 @@ Every minute lost between a road collision and definitive trauma care dramatical
 | **5. Volunteer Network** | Certified First Responders | Consent-gated GPS location discovery, proximity-based incident alerts, and direct accept/decline/complete field response tracking. |
 | **6. Admin & Tenants Portal** | Org & Super Admins | 10-second live system monitor, multi-organization tenant provisioning, 8-role RBAC matrix viewer, user account lifecycle controls, hospital registration, SMS & Admin Mobile Alert Queue acknowledgement, security events, and audit logs. |
 | **7. AI Intelligence Workbench** | Operations & QA Leads | Automated safety evaluation suite verifying Gemini AI & deterministic fallback outputs against WHO/IFRC first-aid guardrails (e.g., helmet/C-spine safety, zero unauthorized prescriptions). |
-
----
-
-## 🖼️ UI Screens & Downloadable Gallery
-
-Below are the high-resolution UI screen mockups and architecture graphics created for RescueNet AI. You can right-click any image to download or inspect them:
-
-| UI Screen / Graphic | Description | Download Link |
-| :--- | :--- | :--- |
-| **1. Hospital Portal (`TraumaReady`)** | Live incoming ambulance ETA stream, ICU & trauma bay occupancy rates, ED diversion toggle, and SBAR clinical handovers. | [Download UI Screen (`.jpg`)](src/assets/images/rescuenet_hospital_portal_screen_1797183445179.jpg) |
-| **2. Command Centre Dashboard** | Google Maps corridor grid with active incidents, moving units, hospital pins, and autonomous orchestration timeline. | [Download UI Screen (`.jpg`)](src/assets/images/rescuenet_command_centre_screen_1797183457397.jpg) |
-| **3. Public Responder SOS & CrashSense** | 7-tier impact test presets, 60-second safety countdown, manual SOS, and FirstAid Guardian AI recommendations. | [Download UI Screen (`.jpg`)](src/assets/images/rescuenet_public_sos_screen_1797183467449.jpg) |
-| **4. Multi-Portal Ecosystem Overview** | Complete architecture layout covering all 7 role-based portals and workflows. | [Download Graphic (`.jpg`)](src/assets/images/rescuenet_portals_overview_1797179970137.jpg) |
-| **5. CrashSense & SafeRoute Pipeline** | Detailed sensor impact evaluation and OSRM/Google Maps routing fallback architecture. | [Download Graphic (`.jpg`)](src/assets/images/rescuenet_crashsense_flow_1797179973370.jpg) |
-
-<p align="center">
-  <img src="src/assets/images/rescuenet_hospital_portal_screen_1797183445179.jpg" alt="Hospital Portal UI Screen" width="48%" />
-  <img src="src/assets/images/rescuenet_command_centre_screen_1797183457397.jpg" alt="Command Centre UI Screen" width="48%" />
-  <br /><br />
-  <img src="src/assets/images/rescuenet_public_sos_screen_1797183467449.jpg" alt="Public SOS UI Screen" width="48%" />
-  <img src="src/assets/images/rescuenet_portals_overview_1797179970137.jpg" alt="Portals Overview" width="48%" />
-</p>
 
 ---
 
@@ -142,57 +212,6 @@ Anyone running or publishing RescueNet AI can access **every feature for free** 
 | **`GOOGLE_MAPS_API_KEY`** | Optional | Same free Google Cloud Maps key (enable **Routes API**) | Enables live traffic-aware road directions via Google Routes API. |
 | **`SAFEROUTE_OSRM_URL`** | Pre-configured | **100% Free — No API Key Required!** Default: `https://router.project-osrm.org` | Real road-network geometry, distance, and ETA calculations out of the box. |
 | **`RESCUENET_SMS_WEBHOOK_URL`** | Optional | **Free** via [ntfy.sh](https://ntfy.sh), Discord/Slack webhooks, or Twilio free trial | Forwards live SOS SMS/push payloads externally. *(Built-in in-app Admin Mobile Alert Queue works with zero config.)* |
-| **`RESCUENET_ENV`** | Optional | Set to `development` (default) or `production` | Controls production strictness and bootstrap rules. |
-| **`RESCUENET_ADMIN_PASSCODE`** | Optional | Any strong passcode you choose | Master administrator bootstrap/login passcode override in production. |
-| **`RESCUENET_JWT_SECRET`** | Optional | Any random 32+ char string | Persistent JWT signing secret across server restarts. |
-
-> **Tip for AI Studio & Cloud Run Users:** If you are viewing the **published live app**, the required free API keys are already configured on the server — just open the app, set up your organization, and start using all features immediately!
-
----
-
-## How Anyone Can Use RescueNet AI
-
-### Option A: Use the Live Published App (Zero Setup)
-1. **Open the App:** Launch the published app URL in any desktop or mobile browser.
-2. **First-Run Platform Setup (Brand-New Clean Start):**
-   - Because all sample data has been removed, the very first visitor initializes their workspace: enter an **Organization Name**, **Operating Region**, **Admin Name**, **Admin Email**, and **Password** to claim `SUPER_ADMIN` access.
-3. **Create Role Accounts:**
-   - Sign in as Admin to provision staff, **or** open **Sign In / Register → Create Account** so anyone can register as a **Public Responder**, **Volunteer**, **Ambulance Driver**, or **Hospital Clinician** under your organization (or create a new organization).
-4. **Onboard Your Facilities & Fleet:**
-   - **Hospital Portal:** Register your hospital facility with address, phone, GPS coordinates (`Use Device GPS`), ICU beds, trauma bays, and ventilators.
-   - **Driver Portal:** Register ambulance units (`ALS` / `BLS`) with current coordinates.
-5. **Run the Full Emergency Workflow:**
-   - Trigger **Manual SOS** or test **CrashSense** in the **Public Responder** portal → Watch autonomous orchestration dispatch an ambulance in **Command Centre** → Update driver route & hospital selection in **Driver Portal** → Acknowledge SBAR handover & ICU capacity in **Hospital Portal**.
-6. **Install on Your Phone (Mobile App):**
-   - **Android (Chrome / Edge):** Tap the **Install App** button in the top bar (or browser menu → *Add to Home screen*).
-   - **iOS (Safari):** Tap **Share** → **Add to Home Screen**.
-
-### Option B: Run Locally or Self-Host Your Own Copy
-
-```bash
-# 1. Clone the repository
-git clone <your-github-repo-url>
-cd rescuenet-ai
-
-# 2. Install dependencies
-npm install
-
-# 3. Configure environment variables using free API keys
-cp .env.example .env
-# Edit .env and paste your free GEMINI_API_KEY and VITE_GOOGLE_MAPS_API_KEY
-
-# 4. Start development server (serves React + Express API + WebSockets on port 3000)
-npm run dev
-```
-
-For a **production build**:
-
-```bash
-npm run build
-npm start
-```
-
-Open `http://localhost:3000` in your browser.
 
 ---
 
@@ -213,38 +232,6 @@ Every API route enforces JWT verification, role permissions, and organization te
 
 ---
 
-## Project Structure
-
-```text
-├── server.ts                  # Express API, JWT/RBAC middleware, WebSocket server, Vite/dist serving
-├── server/
-│   ├── db.ts                  # SQLite WAL schema & 8-role RBAC permission matrix (clean initial DB)
-│   ├── ai.ts                  # Gemini AI service + deterministic WHO/IFRC medical & Tamil fallbacks
-│   └── engines.ts             # CrashSense 7-tier evaluator, SafeRoute OSRM/Google engine, Orchestrator
-├── src/
-│   ├── App.tsx                # Multi-portal shell, first-run onboarding, auth modal, WebSocket sync
-│   ├── components/
-│   │   ├── HospitalPortal.tsx       # TraumaReady hospital capacity & incoming dispatch portal
-│   │   ├── PublicPortal.tsx         # Manual SOS, CrashSense Lab, Medical Profile, RescueMesh, FirstAid
-│   │   ├── DriverPortal.tsx         # Ambulance unit assignment, SafeRoute & telemetry updates
-│   │   ├── CommandCentrePortal.tsx  # Live dispatch dashboard, overrides, RescueIQ & SBAR
-│   │   ├── VolunteerPortal.tsx      # Nearby responder discovery & incident alerts
-│   │   ├── AdminPortal.tsx          # Live 10s monitor, tenants, users, SMS alerts, security & audit
-│   │   ├── WorkbenchPortal.tsx      # Automated AI medical safety evaluation suite
-│   │   ├── RouteMapPanel.tsx        # Real Google Maps canvas with markers & route polylines
-│   │   ├── PWAInstallButton.tsx     # One-click mobile/desktop PWA installation prompt
-│   │   └── OfflineIndicator.tsx     # Network status banner for RescueMesh offline resilience
-│   ├── lib/
-│   │   ├── api.ts                   # Typed authenticated fetch wrapper
-│   │   └── rescueMeshCrypto.ts      # Web Crypto AES-256-GCM encryption & local offline queue
-│   └── assets/images/               # Project showcase & architecture graphics
-├── public/                    # PWA icons, manifest assets, favicon
-├── .env.example               # Free API key configuration template
-└── vite.config.ts             # Vite 8 + Tailwind v4 + Workbox PWA configuration
-```
-
----
-
 ## Future Enhancements & Roadmap
 
 RescueNet AI is continually evolving to bridge the gap between emergency services and cutting-edge technology. The planned roadmap includes:
@@ -254,7 +241,6 @@ RescueNet AI is continually evolving to bridge the gap between emergency service
 3. **Gemini Live Audio/Video Multimodal Streaming:** Integrating the Gemini Live API for real-time bidirectional voice and video streaming, allowing bystanders or paramedics to stream camera feeds directly to the Command Centre and Gemini AI triage engine.
 4. **Smart City Traffic Light Corridor Preemption:** Integration with municipal IoT traffic control systems to automatically trigger green lights along the `SafeRoute` ambulance corridor, shaving critical minutes off transport times.
 5. **Predictive Accident Hotspot Heatmaps:** Machine learning analysis of historical crash records, road geometry, weather feeds, and time-of-day traffic patterns to proactively position ambulance fleets in high-risk zones before collisions occur.
-6. **Multi-Language Voice Dispatch & IVR Integration:** Expanding the bilingual English-Tamil voice assistant to support regional emergency voice call-ins and automated Interactive Voice Response (IVR) callbacks.
 
 ---
 
