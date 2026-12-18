@@ -13,16 +13,36 @@ import {
   translateEmergencyText,
 } from './server/ai.ts';
 import {
+  assertCrashEventAccess,
+  assertHospitalAccess,
+  assertOrgAccess,
+  assertVolunteerAssignmentAccess,
+  canAccessIncident,
+  coarsenCoord,
+  decryptCoords,
+  encryptCoords,
+  formatIncidentForUser,
+  isIncidentAssignedToHospital,
+  resolveVolunteerIdForUser,
+} from './server/authz.ts';
+import {
+  decryptField,
+  decryptRescueMeshPacketPayload,
+  deriveOrgMeshKey,
+  encryptField,
+  getActiveKeyVersion,
+} from './server/crypto.ts';
+import {
   db,
   ENVIRONMENT,
   getUserProfileByRow,
   getVictimSnapshot,
+  hashInviteToken,
   hashPassword,
   initDatabase,
   insertAuditLog,
   insertSecurityEvent,
   IS_PRODUCTION,
-  type JwtPayload,
   ROLE_PERMISSION_MATRIX,
   signToken,
   verifyPassword,
@@ -49,28 +69,100 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+// Never trust X-Forwarded-For unless explicitly enabled for a trusted reverse proxy.
+app.set('trust proxy', process.env.RESCUENET_TRUST_PROXY === 'true');
 app.use(express.json({ limit: '1mb' }));
 
-// In-memory login rate limiter (5 failed attempts per 60s window per email/IP)
+// Security headers & Content Security Policy
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(self)');
+  if (IS_PRODUCTION) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  const scriptSrc = IS_PRODUCTION
+    ? "script-src 'self' https://maps.googleapis.com"
+    : "script-src 'self' 'unsafe-inline' https://maps.googleapis.com";
+  res.setHeader(
+    'Content-Security-Policy',
+    [
+      "default-src 'self'",
+      scriptSrc,
+      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+      "font-src 'self' https://fonts.gstatic.com data:",
+      "img-src 'self' data: blob: https://maps.gstatic.com https://maps.googleapis.com",
+      "connect-src 'self' ws: wss: https://maps.googleapis.com https://router.project-osrm.org",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "frame-ancestors 'none'",
+    ].join('; '),
+  );
+  next();
+});
+
+// Bounded, independent per-IP and per-account login rate limiters (60s window)
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const MAX_ACCOUNT_LOGIN_ATTEMPTS = 5;
+const MAX_IP_LOGIN_ATTEMPTS = 20;
+const MAX_RATE_LIMIT_ENTRIES = 5_000;
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 
-function checkRateLimit(key: string): boolean {
-  const now = Date.now();
+function pruneRateLimits(now: number): void {
+  for (const [k, v] of loginAttempts.entries()) {
+    if (v.resetAt < now) {
+      loginAttempts.delete(k);
+    }
+  }
+  while (loginAttempts.size >= MAX_RATE_LIMIT_ENTRIES) {
+    const oldestKey = loginAttempts.keys().next().value;
+    if (!oldestKey) break;
+    loginAttempts.delete(oldestKey);
+  }
+}
+
+function isUnderLimit(key: string, maxAttempts: number, now: number): boolean {
   const entry = loginAttempts.get(key);
   if (!entry || entry.resetAt < now) {
     return true;
   }
-  return entry.count < 5;
+  return entry.count < maxAttempts;
 }
 
-function recordFailedLogin(key: string): void {
+function checkLoginRateLimit(ip: string, email: string): boolean {
   const now = Date.now();
+  return (
+    isUnderLimit(`ip:${ip}`, MAX_IP_LOGIN_ATTEMPTS, now) &&
+    isUnderLimit(`acct:${email}`, MAX_ACCOUNT_LOGIN_ATTEMPTS, now)
+  );
+}
+
+function incrementRateLimitKey(key: string, now: number): void {
   const entry = loginAttempts.get(key);
   if (!entry || entry.resetAt < now) {
-    loginAttempts.set(key, { count: 1, resetAt: now + 60_000 });
+    pruneRateLimits(now);
+    loginAttempts.set(key, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
   } else {
     entry.count += 1;
   }
+}
+
+function recordFailedLogin(ip: string, email: string): void {
+  const now = Date.now();
+  incrementRateLimitKey(`ip:${ip}`, now);
+  incrementRateLimitKey(`acct:${email}`, now);
+}
+
+function clearLoginFailures(ip: string, email: string): void {
+  loginAttempts.delete(`ip:${ip}`);
+  loginAttempts.delete(`acct:${email}`);
+}
+
+function safeSecretEquals(a: string, b: string): boolean {
+  const digestA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const digestB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(digestA, digestB);
 }
 
 interface AuthedRequest extends Request {
@@ -127,25 +219,6 @@ function resolveTargetOrg(req: AuthedRequest): string {
   return user.organization_id;
 }
 
-function assertOrgAccess(
-  user: NonNullable<AuthedRequest['authUser']>,
-  recordOrgId: string,
-  resourceName: string,
-): boolean {
-  if (user.role === 'SUPER_ADMIN') return true;
-  if (user.organization_id !== recordOrgId) {
-    insertSecurityEvent(
-      'TENANT_ACCESS_DENIED',
-      `Cross-organization access blocked on ${resourceName} (${recordOrgId}) for user in ${user.organization_id}`,
-      user.organization_id,
-      user.user_id,
-      user.email,
-    );
-    return false;
-  }
-  return true;
-}
-
 function formatHospitalRow(r: Record<string, unknown>) {
   return {
     ...r,
@@ -157,8 +230,20 @@ function formatHospitalRow(r: Record<string, unknown>) {
 
 function formatIncidentRow(r: Record<string, unknown>) {
   const victimUserId = r.victim_user_id ? String(r.victim_user_id) : null;
+  let latitude = Number(r.latitude ?? 0);
+  let longitude = Number(r.longitude ?? 0);
+  try {
+    const exact = decryptCoords(r, `incidents|${String(r.incident_id)}|${String(r.organization_id)}|coords`);
+    latitude = exact.latitude;
+    longitude = exact.longitude;
+  } catch {
+    // Fall back to coarse coordinates
+  }
+  const { coords_enc: _omitCoordsEnc, ...rest } = r;
   return {
-    ...r,
+    ...rest,
+    latitude,
+    longitude,
     is_simulation: Boolean(r.is_simulation),
     crash_sensor_triggered: Boolean(r.crash_sensor_triggered),
     victim_snapshot: getVictimSnapshot(victimUserId),
@@ -178,13 +263,93 @@ function getFirstAidReportsForIncident(incidentId: string) {
 
 // --- WebSocket Server ---
 const server = http.createServer(app);
-const wss = new WebSocketServer({ noServer: true });
-const wsClients = new Map<WebSocket, { userId: string; role: string; organizationId: string }>();
+const WS_MAX_PAYLOAD_BYTES = 4096;
+const WS_RATE_WINDOW_MS = 10_000;
+const WS_MAX_MESSAGES_PER_WINDOW = 20;
+const wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD_BYTES });
+
+interface WsClientMeta {
+  userId: string;
+  email: string;
+  role: string;
+  organizationId: string;
+  hospitalId: string | null;
+  ambulanceId: string | null;
+  volunteerId: string | null;
+  channel: 'general' | 'command-centre';
+  msgCount: number;
+  msgResetAt: number;
+}
+
+const wsClients = new Map<WebSocket, WsClientMeta>();
+
+function getAllowedWsOrigins(): Set<string> {
+  const allowed = new Set<string>();
+  const rawList = (process.env.RESCUENET_ALLOWED_ORIGINS || '').split(',');
+  for (const item of rawList) {
+    const trimmed = item.trim();
+    if (trimmed && trimmed !== '*') {
+      try {
+        allowed.add(new URL(trimmed).origin);
+      } catch {
+        // Ignore malformed origins
+      }
+    }
+  }
+  const appUrl = (process.env.APP_URL || '').trim();
+  if (appUrl && appUrl !== 'MY_APP_URL') {
+    try {
+      allowed.add(new URL(appUrl).origin);
+    } catch {
+      // Ignore malformed APP_URL
+    }
+  }
+  if (!IS_PRODUCTION) {
+    allowed.add('http://localhost:3000');
+    allowed.add('http://127.0.0.1:3000');
+    allowed.add('http://localhost:5173');
+    allowed.add('http://127.0.0.1:5173');
+  }
+  return allowed;
+}
+
+function isAllowedWsOrigin(originHeader: string | undefined): boolean {
+  if (!originHeader || originHeader === '*') return false;
+  try {
+    const parsedOrigin = new URL(originHeader).origin;
+    return getAllowedWsOrigins().has(parsedOrigin);
+  } catch {
+    return false;
+  }
+}
+
+export function terminateUserWebSockets(userId: string, reason = 'Account authorization revoked'): void {
+  for (const [client, meta] of wsClients.entries()) {
+    if (meta.userId === userId) {
+      try {
+        client.close(4003, reason);
+      } catch {
+        // Ignore close errors
+      }
+      wsClients.delete(client);
+    }
+  }
+}
 
 server.on('upgrade', (req, socket, head) => {
   try {
     const url = new URL(req.url || '/', 'http://localhost');
-    if (url.pathname === '/ws') {
+    if (url.pathname === '/ws' || url.pathname === '/ws/command-centre') {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+      if (!isAllowedWsOrigin(origin)) {
+        insertSecurityEvent(
+          'WS_ORIGIN_REJECTED',
+          `Rejected WebSocket upgrade from origin=${origin || 'missing'} on ${url.pathname}`,
+        );
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(req, socket, head, (ws) => {
         wss.emit('connection', ws, req);
       });
@@ -199,25 +364,187 @@ server.on('upgrade', (req, socket, head) => {
 wss.on('connection', (ws, req) => {
   try {
     const url = new URL(req.url || '/ws', 'http://localhost');
-    const token = url.searchParams.get('token') || '';
-    const decoded: JwtPayload | null = token ? verifyToken(token) : null;
-    if (!decoded) {
-      ws.close(4001, 'Unauthorized');
+    const expectedChannel = url.pathname === '/ws/command-centre' ? 'command-centre' : 'general';
+    const rawTicket = url.searchParams.get('ticket') || '';
+    if (!rawTicket) {
+      ws.close(4001, 'WebSocket ticket required');
       return;
     }
-    wsClients.set(ws, {
-      userId: decoded.sub,
-      role: decoded.role,
-      organizationId: decoded.organization_id,
+
+    const ticketHash = hashInviteToken(rawTicket);
+    const now = new Date().toISOString();
+    let claimed:
+      | { user_id: string; organization_id: string; role: string; channel: string }
+      | undefined;
+
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      claimed = db
+        .prepare(
+          `UPDATE ws_tickets
+           SET used_at = ?
+           WHERE ticket_hash = ? AND used_at IS NULL AND expires_at > ?
+           RETURNING user_id, organization_id, role, channel`,
+        )
+        .get(now, ticketHash, now) as
+        | { user_id: string; organization_id: string; role: string; channel: string }
+        | undefined;
+      db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback error
+      }
+      throw err;
+    }
+
+    if (!claimed || claimed.channel !== expectedChannel) {
+      insertSecurityEvent('WS_TICKET_REJECTED', `Rejected invalid/expired/reused WS ticket on ${url.pathname}`);
+      ws.close(4001, 'Invalid or expired WebSocket ticket');
+      return;
+    }
+
+    const userRow = db
+      .prepare('SELECT * FROM users WHERE user_id = ?')
+      .get(claimed.user_id) as Record<string, unknown> | undefined;
+    if (
+      !userRow ||
+      String(userRow.status) !== 'ACTIVE' ||
+      String(userRow.role) !== claimed.role ||
+      String(userRow.organization_id) !== claimed.organization_id
+    ) {
+      insertSecurityEvent(
+        'WS_USER_REVOKED',
+        `Rejected WebSocket for inactive or mismatched user ${claimed.user_id}`,
+        claimed.organization_id,
+        claimed.user_id,
+      );
+      ws.close(4003, 'Account inactive or unauthorized');
+      return;
+    }
+
+    const profile = getUserProfileByRow(userRow);
+    if (expectedChannel === 'command-centre' && !profile.permissions.includes('admin:monitoring')) {
+      ws.close(4003, 'Command-centre permission required');
+      return;
+    }
+
+    const meta: WsClientMeta = {
+      userId: profile.user_id,
+      email: profile.email,
+      role: profile.role,
+      organizationId: profile.organization_id,
+      hospitalId: profile.hospital_id,
+      ambulanceId: profile.ambulance_id,
+      volunteerId: resolveVolunteerIdForUser(profile),
+      channel: expectedChannel,
+      msgCount: 0,
+      msgResetAt: Date.now() + WS_RATE_WINDOW_MS,
+    };
+    wsClients.set(ws, meta);
+    ws.send(JSON.stringify({ type: 'ws:connected', organization_id: profile.organization_id, channel: expectedChannel }));
+
+    ws.on('message', (rawData) => {
+      const nowMs = Date.now();
+      if (nowMs > meta.msgResetAt) {
+        meta.msgCount = 0;
+        meta.msgResetAt = nowMs + WS_RATE_WINDOW_MS;
+      }
+      meta.msgCount += 1;
+      if (meta.msgCount > WS_MAX_MESSAGES_PER_WINDOW) {
+        ws.close(4008, 'WebSocket rate limit exceeded');
+        wsClients.delete(ws);
+        return;
+      }
+
+      try {
+        const parsed = JSON.parse(rawData.toString('utf8')) as { type?: unknown };
+        if (parsed && parsed.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', timestamp: new Date().toISOString() }));
+          return;
+        }
+        insertSecurityEvent(
+          'WS_UNAUTHORIZED_MESSAGE',
+          `Rejected incoming WebSocket message type=${String(parsed?.type || 'unknown')} from ${meta.userId}`,
+          meta.organizationId,
+          meta.userId,
+          meta.email,
+        );
+        ws.send(JSON.stringify({ type: 'ws:error', error: 'Unauthorized or unsupported message type.' }));
+      } catch {
+        ws.send(JSON.stringify({ type: 'ws:error', error: 'Malformed WebSocket message.' }));
+      }
     });
-    ws.send(JSON.stringify({ type: 'ws:connected', organization_id: decoded.organization_id }));
+
+    ws.on('error', () => wsClients.delete(ws));
     ws.on('close', () => wsClients.delete(ws));
   } catch {
     ws.close(4000, 'Bad WebSocket request');
   }
 });
 
-function broadcastOrgEvent(organizationId: string, type: string, payload: Record<string, unknown> = {}) {
+function canClientReceiveEvent(
+  meta: WsClientMeta,
+  organizationId: string,
+  type: string,
+  payload: Record<string, unknown>,
+): boolean {
+  if (meta.role !== 'SUPER_ADMIN' && meta.organizationId !== organizationId) {
+    return false;
+  }
+
+  const perms = ROLE_PERMISSION_MATRIX[meta.role]?.permissions || [];
+  if (meta.role === 'SUPER_ADMIN' || meta.role === 'ORG_ADMIN' || meta.role === 'DISPATCHER') {
+    return true;
+  }
+
+  if (type === 'sms:acknowledged' || type.startsWith('admin:')) {
+    return perms.includes('admin:monitoring');
+  }
+
+  if (type === 'hospital:updated') {
+    if (meta.role === 'HOSPITAL_CLINICIAN' || meta.role === 'HOSPITAL_BED_MANAGER') {
+      return Boolean(meta.hospitalId && payload.hospital_id && String(payload.hospital_id) === meta.hospitalId);
+    }
+    return false;
+  }
+
+  if (type === 'volunteer:updated') {
+    if (meta.role === 'VOLUNTEER') {
+      if (payload.volunteer_id && meta.volunteerId) {
+        return String(payload.volunteer_id) === meta.volunteerId;
+      }
+      if (payload.incident_id && meta.volunteerId) {
+        const assigned = db
+          .prepare('SELECT 1 FROM volunteer_assignments WHERE incident_id = ? AND volunteer_id = ? AND organization_id = ?')
+          .get(String(payload.incident_id), meta.volunteerId, organizationId);
+        return Boolean(assigned);
+      }
+    }
+    return false;
+  }
+
+  if (type === 'rescue_mesh:relayed') {
+    return perms.includes('rescue_mesh:read');
+  }
+
+  if (type === 'incident:updated' || type === 'orchestration:updated' || type === 'first_aid:reported') {
+    const incidentId = payload.incident_id ? String(payload.incident_id) : '';
+    if (!incidentId) return false;
+    const incRow = db
+      .prepare('SELECT * FROM incidents WHERE incident_id = ? AND organization_id = ?')
+      .get(incidentId, organizationId) as Record<string, unknown> | undefined;
+    if (!incRow) return false;
+    const userRow = db.prepare('SELECT * FROM users WHERE user_id = ?').get(meta.userId) as Record<string, unknown> | undefined;
+    if (!userRow || String(userRow.status) !== 'ACTIVE') return false;
+    return canAccessIncident(getUserProfileByRow(userRow), incRow);
+  }
+
+  return false;
+}
+
+export function broadcastOrgEvent(organizationId: string, type: string, payload: Record<string, unknown> = {}) {
   const message = JSON.stringify({
     type,
     organization_id: organizationId,
@@ -225,21 +552,29 @@ function broadcastOrgEvent(organizationId: string, type: string, payload: Record
     ...payload,
   });
   for (const [client, meta] of wsClients.entries()) {
-    if (client.readyState === WebSocket.OPEN) {
-      if (meta.role === 'SUPER_ADMIN' || meta.organizationId === organizationId) {
-        client.send(message);
-      }
+    if (client.readyState !== WebSocket.OPEN) continue;
+    const activeRow = db
+      .prepare('SELECT status FROM users WHERE user_id = ?')
+      .get(meta.userId) as { status: string } | undefined;
+    if (!activeRow || activeRow.status !== 'ACTIVE') {
+      client.close(4003, 'Account authorization revoked');
+      wsClients.delete(client);
+      continue;
+    }
+    if (canClientReceiveEvent(meta, organizationId, type, payload)) {
+      client.send(message);
     }
   }
 }
 
 // Background watchdog for medium-severity / possible-crash countdown auto-escalation
-setInterval(() => {
+const escalationWatchdog = setInterval(() => {
   void escalateExpiredCrashConfirmations((orgId, incidentId) => {
     broadcastOrgEvent(orgId, 'incident:updated', { incident_id: incidentId, auto_escalated: true });
     broadcastOrgEvent(orgId, 'orchestration:updated', { incident_id: incidentId });
   });
 }, 10_000);
+escalationWatchdog.unref();
 
 // --- System & Auth Routes ---
 app.get('/api/health', (_req, res) => {
@@ -247,31 +582,21 @@ app.get('/api/health', (_req, res) => {
     status: 'ok',
     service: 'RescueNet AI Platform',
     version: '2.0.0',
-    environment: ENVIRONMENT,
     database: 'sqlite_ready',
-    ws_clients: wsClients.size,
-    gemini_configured: Boolean((process.env.GEMINI_API_KEY || '').trim() && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
-    google_maps_configured: Boolean(
-      (process.env.GOOGLE_MAPS_API_KEY || '').trim() && process.env.GOOGLE_MAPS_API_KEY !== 'MY_GOOGLE_MAPS_API_KEY',
-    ),
-    sms_webhook_configured: Boolean((process.env.RESCUENET_SMS_WEBHOOK_URL || '').trim()),
     timestamp: new Date().toISOString(),
   });
 });
 
 app.get('/api/auth/bootstrap-status', (_req, res) => {
-  const userCount = (db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number }).cnt;
   const superAdmin = db
     .prepare("SELECT 1 FROM users WHERE role = 'SUPER_ADMIN' AND status = 'ACTIVE' LIMIT 1")
     .get();
-  const orgs = db.prepare('SELECT * FROM organizations ORDER BY created_at ASC').all();
   res.json({
     environment: ENVIRONMENT,
     is_production: IS_PRODUCTION,
     demo_mode_enabled: false,
     admin_password_claimed: Boolean(superAdmin),
-    has_users: userCount > 0,
-    organizations: orgs,
+    organizations: [],
   });
 });
 
@@ -358,15 +683,20 @@ app.post('/api/auth/bootstrap-admin', (req, res) => {
   });
 });
 
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const ALLOWED_BLOOD_GROUPS = new Set(['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-', 'UNKNOWN']);
+const PUBLIC_SELF_ROLES = new Set(['PUBLIC_USER', 'VOLUNTEER']);
+const INVITE_REQUIRED_ROLES = new Set(['AMBULANCE_DRIVER', 'HOSPITAL_CLINICIAN']);
+
 app.post('/api/auth/register', (req, res) => {
   const {
     email,
     display_name,
     password,
     role,
+    invite_token,
     organization_id,
     organization_name,
-    organization_region,
     phone,
     blood_group,
     ambulance_registration,
@@ -378,57 +708,148 @@ app.post('/api/auth/register', (req, res) => {
     longitude,
     skills,
   } = req.body as {
-    email?: string;
-    display_name?: string;
-    password?: string;
-    role?: string;
-    organization_id?: string;
-    organization_name?: string;
-    organization_region?: string;
-    phone?: string;
-    blood_group?: string;
-    ambulance_registration?: string;
-    ambulance_type?: string;
-    ambulance_capabilities?: string;
-    hospital_name?: string;
-    hospital_address?: string;
-    latitude?: number;
-    longitude?: number;
-    skills?: string;
+    email?: unknown;
+    display_name?: unknown;
+    password?: unknown;
+    role?: unknown;
+    invite_token?: unknown;
+    organization_id?: unknown;
+    organization_name?: unknown;
+    organization_region?: unknown;
+    phone?: unknown;
+    blood_group?: unknown;
+    ambulance_registration?: unknown;
+    ambulance_type?: unknown;
+    ambulance_capabilities?: unknown;
+    hospital_name?: unknown;
+    hospital_address?: unknown;
+    latitude?: unknown;
+    longitude?: unknown;
+    skills?: unknown;
   };
 
-  const cleanEmail = (email || '').trim().toLowerCase();
-  const cleanName = (display_name || '').trim();
-  const targetRole = (role || 'PUBLIC_USER').trim().toUpperCase();
-  const allowedSelfRoles = ['PUBLIC_USER', 'VOLUNTEER', 'AMBULANCE_DRIVER', 'HOSPITAL_CLINICIAN'];
+  const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const cleanName = typeof display_name === 'string' ? display_name.trim() : '';
+  const rawPassword = typeof password === 'string' ? password : '';
+  const targetRole = (typeof role === 'string' && role.trim() ? role.trim() : 'PUBLIC_USER').toUpperCase();
+  const rawInviteToken = typeof invite_token === 'string' ? invite_token.trim() : '';
+  const requestedOrgId = typeof organization_id === 'string' ? organization_id.trim() : '';
+  const requestedOrgName = typeof organization_name === 'string' ? organization_name.trim() : '';
 
-  if (!cleanEmail || !cleanEmail.includes('@') || !cleanName || !password || password.length < 8) {
-    res.status(400).json({ error: 'Valid email, full name, and password (>= 8 chars) are required.' });
+  if (!cleanEmail || cleanEmail.length > 254 || !EMAIL_REGEX.test(cleanEmail)) {
+    res.status(400).json({ error: 'A valid email address (<= 254 chars) is required.' });
     return;
   }
-  if (!allowedSelfRoles.includes(targetRole)) {
+  if (cleanName.length < 2 || cleanName.length > 100) {
+    res.status(400).json({ error: 'Full name must be between 2 and 100 characters.' });
+    return;
+  }
+  if (rawPassword.length < 8 || rawPassword.length > 128) {
+    res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+    return;
+  }
+
+  const cleanPhone = typeof phone === 'string' ? phone.trim() : '';
+  const cleanBloodGroup = (typeof blood_group === 'string' && blood_group.trim() ? blood_group.trim() : 'UNKNOWN').toUpperCase();
+  const cleanSkills = typeof skills === 'string' ? skills.trim() : '';
+  const cleanAmbReg = typeof ambulance_registration === 'string' ? ambulance_registration.trim() : '';
+  const cleanAmbType = typeof ambulance_type === 'string' ? ambulance_type.trim() : '';
+  const cleanAmbCaps = typeof ambulance_capabilities === 'string' ? ambulance_capabilities.trim() : '';
+  const cleanHospName = typeof hospital_name === 'string' ? hospital_name.trim() : '';
+  const cleanHospAddr = typeof hospital_address === 'string' ? hospital_address.trim() : '';
+
+  if (cleanPhone.length > 32) {
+    res.status(400).json({ error: 'Phone number must be 32 characters or fewer.' });
+    return;
+  }
+  if (!ALLOWED_BLOOD_GROUPS.has(cleanBloodGroup)) {
+    res.status(400).json({ error: 'Invalid blood group.' });
+    return;
+  }
+  if (
+    cleanSkills.length > 300 ||
+    cleanAmbReg.length > 64 ||
+    cleanAmbType.length > 32 ||
+    cleanAmbCaps.length > 300 ||
+    cleanHospName.length > 150 ||
+    cleanHospAddr.length > 300
+  ) {
+    res.status(400).json({ error: 'One or more registration fields exceed maximum allowed length.' });
+    return;
+  }
+  if (
+    latitude !== undefined &&
+    (typeof latitude !== 'number' || !Number.isFinite(latitude) || latitude < -90 || latitude > 90)
+  ) {
+    res.status(400).json({ error: 'Latitude must be a valid number between -90 and 90.' });
+    return;
+  }
+  if (
+    longitude !== undefined &&
+    (typeof longitude !== 'number' || !Number.isFinite(longitude) || longitude < -180 || longitude > 180)
+  ) {
+    res.status(400).json({ error: 'Longitude must be a valid number between -180 and 180.' });
+    return;
+  }
+
+  if (!PUBLIC_SELF_ROLES.has(targetRole) && !INVITE_REQUIRED_ROLES.has(targetRole)) {
     res.status(403).json({ error: `Self-registration is not allowed for privileged role ${targetRole}.` });
+    return;
+  }
+  if (INVITE_REQUIRED_ROLES.has(targetRole) && !rawInviteToken) {
+    res.status(403).json({
+      error: `Registration as ${targetRole} requires an authorized organization invitation token.`,
+    });
+    return;
+  }
+  if (!rawInviteToken && (requestedOrgId === '__NEW__' || requestedOrgName)) {
+    res.status(403).json({ error: 'Unauthenticated organization creation is not permitted.' });
     return;
   }
 
   const now = new Date().toISOString();
-  let orgId = (organization_id || '').trim();
-  if (!orgId || orgId === '__NEW__') {
-    const cleanOrgName = (organization_name || '').trim();
-    if (cleanOrgName) {
-      orgId = `ORG-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-      db.prepare('INSERT INTO organizations (organization_id, name, region, created_at) VALUES (?, ?, ?, ?)').run(
-        orgId,
-        cleanOrgName,
-        (organization_region || 'Primary Region').trim(),
-        now,
-      );
+  const userId = `USR-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const lat = typeof latitude === 'number' ? latitude : 0;
+  const lon = typeof longitude === 'number' ? longitude : 0;
+
+  let orgId = '';
+  let ambulanceId: string | null = null;
+  let hospitalId: string | null = null;
+  let volunteerId: string | null = null;
+
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    if (rawInviteToken) {
+      const tokenHash = hashInviteToken(rawInviteToken);
+      const claimedInvite = db
+        .prepare(
+          `UPDATE registration_invites
+           SET used_at = ?, used_by_user_id = ?
+           WHERE token_hash = ? AND role = ? AND used_at IS NULL AND expires_at > ?
+           RETURNING invite_id, organization_id, role`,
+        )
+        .get(now, userId, tokenHash, targetRole, now) as
+        | { invite_id: string; organization_id: string; role: string }
+        | undefined;
+
+      if (!claimedInvite) {
+        db.exec('ROLLBACK;');
+        insertSecurityEvent('INVALID_INVITE_REDEEM', `Rejected invitation redemption for role=${targetRole}`, null, null, cleanEmail);
+        res.status(403).json({ error: 'Invalid, expired, already used, or role-mismatched invitation token.' });
+        return;
+      }
+      if (requestedOrgId && requestedOrgId !== claimedInvite.organization_id) {
+        db.exec('ROLLBACK;');
+        res.status(403).json({ error: 'Invitation token is not valid for the requested organization.' });
+        return;
+      }
+      orgId = claimedInvite.organization_id;
     } else {
-      const existingOrg = db.prepare('SELECT organization_id FROM organizations ORDER BY created_at ASC LIMIT 1').get() as
+      const primaryOrg = db.prepare('SELECT organization_id FROM organizations ORDER BY created_at ASC LIMIT 1').get() as
         | { organization_id: string }
         | undefined;
-      if (existingOrg) {
-        orgId = existingOrg.organization_id;
+      if (primaryOrg) {
+        orgId = primaryOrg.organization_id;
       } else {
         orgId = 'ORG-MAIN';
         db.prepare('INSERT INTO organizations (organization_id, name, region, created_at) VALUES (?, ?, ?, ?)').run(
@@ -438,118 +859,118 @@ app.post('/api/auth/register', (req, res) => {
           now,
         );
       }
+      if (requestedOrgId && requestedOrgId !== orgId) {
+        db.exec('ROLLBACK;');
+        res.status(403).json({ error: 'Joining another organization requires an authorized invitation token.' });
+        return;
+      }
     }
-  } else {
-    const orgExists = db.prepare('SELECT 1 FROM organizations WHERE organization_id = ?').get(orgId);
-    if (!orgExists) {
-      res.status(400).json({ error: 'Selected organization does not exist.' });
+
+    const dup = db.prepare('SELECT 1 FROM users WHERE LOWER(email) = ?').get(cleanEmail);
+    if (dup) {
+      db.exec('ROLLBACK;');
+      res.status(409).json({ error: 'An account with this email already exists.' });
       return;
     }
-  }
 
-  const dup = db.prepare('SELECT 1 FROM users WHERE LOWER(email) = ?').get(cleanEmail);
-  if (dup) {
-    res.status(409).json({ error: 'An account with this email already exists.' });
-    return;
-  }
+    if (targetRole === 'AMBULANCE_DRIVER') {
+      ambulanceId = `AMB-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      db.prepare(
+        `INSERT INTO ambulances (
+          ambulance_id, organization_id, callsign, registration_number, ambulance_type, capabilities,
+          contact_phone, status, latitude, longitude, driver_name, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'AVAILABLE', ?, ?, ?, ?)`,
+      ).run(
+        ambulanceId,
+        orgId,
+        `Unit-${ambulanceId.slice(-4)}`,
+        cleanAmbReg || ambulanceId,
+        cleanAmbType || 'ALS',
+        cleanAmbCaps || 'Oxygen, Defibrillator, Trauma Kit',
+        cleanPhone,
+        lat,
+        lon,
+        cleanName,
+        now,
+      );
+    } else if (targetRole === 'HOSPITAL_CLINICIAN') {
+      hospitalId = `HOSP-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      db.prepare(
+        `INSERT INTO hospitals (
+          hospital_id, organization_id, name, address, zone, contact_phone, latitude, longitude,
+          readiness, ed_status, trauma_level, specialties, total_beds, available_beds, icu_total,
+          icu_available, trauma_bays_total, trauma_bays_available, ventilators_available,
+          oxygen_available, ot_available, blood_bank_available, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'READY', 'OPEN', 'LEVEL_2_TRAUMA', 'Emergency & Trauma Care', 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, ?)`,
+      ).run(
+        hospitalId,
+        orgId,
+        cleanHospName || `${cleanName} Medical Center`,
+        cleanHospAddr || 'Address pending update',
+        'Primary Zone',
+        cleanPhone,
+        lat,
+        lon,
+        now,
+      );
+    } else if (targetRole === 'VOLUNTEER') {
+      volunteerId = `VOL-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    }
 
-  const userId = `USR-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-  const cleanPhone = (phone || '').trim();
-  const lat = typeof latitude === 'number' && Number.isFinite(latitude) ? latitude : 0;
-  const lon = typeof longitude === 'number' && Number.isFinite(longitude) ? longitude : 0;
-
-  let ambulanceId: string | null = null;
-  let hospitalId: string | null = null;
-  let volunteerId: string | null = null;
-
-  if (targetRole === 'AMBULANCE_DRIVER') {
-    ambulanceId = `AMB-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
     db.prepare(
-      `INSERT INTO ambulances (
-        ambulance_id, organization_id, callsign, registration_number, ambulance_type, capabilities,
-        contact_phone, status, latitude, longitude, driver_name, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'AVAILABLE', ?, ?, ?, ?)`,
+      `INSERT INTO users (
+        user_id, email, display_name, password_hash, organization_id, role, ambulance_id, hospital_id, volunteer_id, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`,
     ).run(
-      ambulanceId,
-      orgId,
-      `Unit-${ambulanceId.slice(-4)}`,
-      (ambulance_registration || ambulanceId).trim(),
-      (ambulance_type || 'ALS').trim(),
-      (ambulance_capabilities || 'Oxygen, Defibrillator, Trauma Kit').trim(),
-      cleanPhone,
-      lat,
-      lon,
-      cleanName,
-      now,
-    );
-  } else if (targetRole === 'HOSPITAL_CLINICIAN') {
-    hospitalId = `HOSP-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-    db.prepare(
-      `INSERT INTO hospitals (
-        hospital_id, organization_id, name, address, zone, contact_phone, latitude, longitude,
-        readiness, ed_status, trauma_level, specialties, total_beds, available_beds, icu_total,
-        icu_available, trauma_bays_total, trauma_bays_available, ventilators_available,
-        oxygen_available, ot_available, blood_bank_available, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'READY', 'OPEN', 'LEVEL_2_TRAUMA', 'Emergency & Trauma Care', 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, ?)`,
-    ).run(
-      hospitalId,
-      orgId,
-      (hospital_name || `${cleanName} Medical Center`).trim(),
-      (hospital_address || 'Address pending update').trim(),
-      'Primary Zone',
-      cleanPhone,
-      lat,
-      lon,
-      now,
-    );
-  } else if (targetRole === 'VOLUNTEER') {
-    volunteerId = `VOL-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-  }
-
-  db.prepare(
-    `INSERT INTO users (
-      user_id, email, display_name, password_hash, organization_id, role, ambulance_id, hospital_id, volunteer_id, status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)`,
-  ).run(
-    userId,
-    cleanEmail,
-    cleanName,
-    hashPassword(password),
-    orgId,
-    targetRole,
-    ambulanceId,
-    hospitalId,
-    volunteerId,
-    now,
-    now,
-  );
-
-  if (targetRole === 'PUBLIC_USER') {
-    db.prepare(
-      `INSERT INTO medical_profiles (
-        user_id, full_name, phone, blood_group, allergies, conditions, medications, medical_notes, location_consent, updated_at
-      ) VALUES (?, ?, ?, ?, 'None reported', 'None reported', 'None reported', '', 1, ?)`,
-    ).run(userId, cleanName, cleanPhone, (blood_group || 'UNKNOWN').trim().toUpperCase(), now);
-  } else if (targetRole === 'VOLUNTEER' && volunteerId) {
-    db.prepare(
-      `INSERT INTO volunteers (
-        volunteer_id, user_id, organization_id, full_name, phone, skills, verified_responder,
-        availability, latitude, longitude, location_consent, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 0, 'ONLINE', ?, ?, 1, ?)`,
-    ).run(
-      volunteerId,
       userId,
-      orgId,
+      cleanEmail,
       cleanName,
-      cleanPhone,
-      (skills || 'Basic First Aid, Scene Safety').trim(),
-      lat,
-      lon,
+      hashPassword(rawPassword),
+      orgId,
+      targetRole,
+      ambulanceId,
+      hospitalId,
+      volunteerId,
+      now,
       now,
     );
+
+    if (targetRole === 'PUBLIC_USER') {
+      db.prepare(
+        `INSERT INTO medical_profiles (
+          user_id, full_name, phone, blood_group, allergies, conditions, medications, medical_notes, location_consent, updated_at
+        ) VALUES (?, ?, ?, ?, 'None reported', 'None reported', 'None reported', '', 1, ?)`,
+      ).run(userId, cleanName, cleanPhone, cleanBloodGroup, now);
+    } else if (targetRole === 'VOLUNTEER' && volunteerId) {
+      db.prepare(
+        `INSERT INTO volunteers (
+          volunteer_id, user_id, organization_id, full_name, phone, skills, verified_responder,
+          availability, latitude, longitude, location_consent, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 0, 'ONLINE', ?, ?, 1, ?)`,
+      ).run(
+        volunteerId,
+        userId,
+        orgId,
+        cleanName,
+        cleanPhone,
+        cleanSkills || 'Basic First Aid, Scene Safety',
+        lat,
+        lon,
+        now,
+      );
+    }
+
+    insertAuditLog(orgId, 'USER_SELF_REGISTERED', userId, cleanEmail, `Role=${targetRole}`);
+    db.exec('COMMIT;');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK;');
+    } catch {
+      // Ignore rollback errors if transaction already closed
+    }
+    throw err;
   }
 
-  insertAuditLog(orgId, 'USER_SELF_REGISTERED', userId, cleanEmail, `Role=${targetRole}`);
   const created = db.prepare('SELECT * FROM users WHERE user_id = ?').get(userId) as Record<string, unknown>;
   const profile = getUserProfileByRow(created);
   const token = signToken({
@@ -571,14 +992,15 @@ app.post('/api/auth/register', (req, res) => {
 });
 
 app.post('/api/auth/login', (req, res) => {
-  const { email, password } = req.body as { email?: string; password?: string };
-  const cleanEmail = (email || '').trim().toLowerCase();
-  if (!cleanEmail || !password) {
+  const { email, password } = req.body as { email?: unknown; password?: unknown };
+  const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const rawPassword = typeof password === 'string' ? password : '';
+  if (!cleanEmail || cleanEmail.length > 254 || !rawPassword || rawPassword.length > 128) {
     res.status(400).json({ error: 'Email and password are required.' });
     return;
   }
-  const rateKey = `${req.ip || 'local'}:${cleanEmail}`;
-  if (!checkRateLimit(rateKey)) {
+  const clientIp = req.ip || 'local';
+  if (!checkLoginRateLimit(clientIp, cleanEmail)) {
     insertSecurityEvent('RATE_LIMIT_EXCEEDED', `Login rate limit exceeded for ${cleanEmail}`, null, null, cleanEmail);
     res.status(429).json({ error: 'Too many failed login attempts. Wait 60 seconds and try again.' });
     return;
@@ -593,10 +1015,10 @@ app.post('/api/auth/login', (req, res) => {
     Boolean(envPass) &&
     Boolean(row) &&
     String(row!.role) === 'SUPER_ADMIN' &&
-    password === envPass;
+    safeSecretEquals(rawPassword, envPass);
 
-  if (!row || (!isEnvAdminOverride && (!row.password_hash || !verifyPassword(password, String(row.password_hash))))) {
-    recordFailedLogin(rateKey);
+  if (!row || (!isEnvAdminOverride && (!row.password_hash || !verifyPassword(rawPassword, String(row.password_hash))))) {
+    recordFailedLogin(clientIp, cleanEmail);
     insertSecurityEvent(
       'LOGIN_FAILED',
       `Failed login attempt for ${cleanEmail}`,
@@ -609,10 +1031,19 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   if (String(row.status) !== 'ACTIVE') {
-    res.status(403).json({ error: `Account is ${String(row.status)}.` });
+    recordFailedLogin(clientIp, cleanEmail);
+    insertSecurityEvent(
+      'LOGIN_BLOCKED_INACTIVE',
+      `Blocked login for non-ACTIVE account (${String(row.status)})`,
+      String(row.organization_id),
+      String(row.user_id),
+      cleanEmail,
+    );
+    res.status(401).json({ error: 'Invalid email or password.' });
     return;
   }
 
+  clearLoginFailures(clientIp, cleanEmail);
   const profile = getUserProfileByRow(row);
   const token = signToken({
     sub: profile.user_id,
@@ -641,6 +1072,40 @@ app.get('/api/auth/me', requireAuth(), (req: AuthedRequest, res) => {
   res.json({ user: req.authUser });
 });
 
+app.post('/api/auth/ws-ticket', requireAuth(), (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const requestedChannel =
+    req.body && typeof (req.body as { channel?: unknown }).channel === 'string'
+      ? (req.body as { channel: string }).channel.trim()
+      : 'general';
+  if (requestedChannel !== 'general' && requestedChannel !== 'command-centre') {
+    res.status(400).json({ error: 'Invalid WebSocket channel.' });
+    return;
+  }
+  if (requestedChannel === 'command-centre' && !user.permissions.includes('admin:monitoring')) {
+    res.status(403).json({ error: 'Permission admin:monitoring is required for command-centre channel.' });
+    return;
+  }
+
+  const ticketId = `WST-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const rawTicket = crypto.randomBytes(32).toString('base64url');
+  const ticketHash = hashInviteToken(rawTicket);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 30_000).toISOString();
+
+  db.prepare(
+    `INSERT INTO ws_tickets (
+      ticket_id, ticket_hash, user_id, organization_id, role, channel, expires_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(ticketId, ticketHash, user.user_id, user.organization_id, user.role, requestedChannel, expiresAt, now.toISOString());
+
+  res.status(201).json({
+    ticket: rawTicket,
+    expires_at: expiresAt,
+    channel: requestedChannel,
+  });
+});
+
 app.get('/api/demo-profiles', (_req, res) => {
   res.json({ profiles: [] });
 });
@@ -660,9 +1125,22 @@ app.get('/api/profile/medical', requireAuth('profile:manage'), (req: AuthedReque
     ).run(user.user_id, user.display_name, now);
     row = db.prepare('SELECT * FROM medical_profiles WHERE user_id = ?').get(user.user_id) as Record<string, unknown>;
   }
+  const safeMedDecrypt = (field: string, val: unknown): string => {
+    try {
+      return decryptField(String(val ?? ''), `medical_profiles|${user.user_id}|${field}`);
+    } catch {
+      return '[Protected/Unavailable]';
+    }
+  };
   res.json({
     profile: {
       ...row,
+      phone: safeMedDecrypt('phone', row.phone),
+      blood_group: safeMedDecrypt('blood_group', row.blood_group),
+      allergies: safeMedDecrypt('allergies', row.allergies),
+      conditions: safeMedDecrypt('conditions', row.conditions),
+      medications: safeMedDecrypt('medications', row.medications),
+      medical_notes: safeMedDecrypt('medical_notes', row.medical_notes),
       location_consent: Boolean(row.location_consent),
     },
   });
@@ -707,18 +1185,29 @@ app.put('/api/profile/medical', requireAuth('profile:manage'), (req: AuthedReque
   ).run(
     user.user_id,
     (full_name || user.display_name).trim(),
-    (phone || '+91-90000-00000').trim(),
-    (blood_group || 'UNKNOWN').trim().toUpperCase(),
-    (allergies || 'None reported').trim(),
-    (conditions || 'None reported').trim(),
-    (medications || 'None reported').trim(),
-    (medical_notes || '').trim(),
+    encryptField((phone || '+91-90000-00000').trim(), `medical_profiles|${user.user_id}|phone`),
+    encryptField((blood_group || 'UNKNOWN').trim().toUpperCase(), `medical_profiles|${user.user_id}|blood_group`),
+    encryptField((allergies || 'None reported').trim(), `medical_profiles|${user.user_id}|allergies`),
+    encryptField((conditions || 'None reported').trim(), `medical_profiles|${user.user_id}|conditions`),
+    encryptField((medications || 'None reported').trim(), `medical_profiles|${user.user_id}|medications`),
+    encryptField((medical_notes || '').trim(), `medical_profiles|${user.user_id}|medical_notes`),
     location_consent === false ? 0 : 1,
     now,
   );
   insertAuditLog(user.organization_id, 'MEDICAL_PROFILE_UPDATED', user.user_id, user.email, 'Updated victim medical profile');
   const updated = db.prepare('SELECT * FROM medical_profiles WHERE user_id = ?').get(user.user_id) as Record<string, unknown>;
-  res.json({ profile: { ...updated, location_consent: Boolean(updated.location_consent) } });
+  res.json({
+    profile: {
+      ...updated,
+      phone: (phone || '+91-90000-00000').trim(),
+      blood_group: (blood_group || 'UNKNOWN').trim().toUpperCase(),
+      allergies: (allergies || 'None reported').trim(),
+      conditions: (conditions || 'None reported').trim(),
+      medications: (medications || 'None reported').trim(),
+      medical_notes: (medical_notes || '').trim(),
+      location_consent: Boolean(updated.location_consent),
+    },
+  });
 });
 
 app.get('/api/profile/contacts', requireAuth('profile:manage'), (req: AuthedRequest, res) => {
@@ -727,7 +1216,15 @@ app.get('/api/profile/contacts', requireAuth('profile:manage'), (req: AuthedRequ
     .prepare('SELECT * FROM emergency_contacts WHERE user_id = ? ORDER BY priority_order ASC, created_at ASC')
     .all(user.user_id) as Array<Record<string, unknown>>;
   res.json({
-    contacts: rows.map((r) => ({ ...r, notify_on_critical: Boolean(r.notify_on_critical) })),
+    contacts: rows.map((r) => {
+      let phone = String(r.phone ?? '');
+      try {
+        phone = decryptField(phone, `emergency_contacts|${String(r.contact_id)}|${String(r.organization_id)}|phone`);
+      } catch {
+        phone = '[Protected/Unavailable]';
+      }
+      return { ...r, phone, notify_on_critical: Boolean(r.notify_on_critical) };
+    }),
   });
 });
 
@@ -756,14 +1253,14 @@ app.post('/api/profile/contacts', requireAuth('profile:manage'), (req: AuthedReq
     user.organization_id,
     name.trim(),
     (relationship || 'Family').trim(),
-    phone.trim(),
+    encryptField(phone.trim(), `emergency_contacts|${cid}|${user.organization_id}|phone`),
     Number.isFinite(priority_order) ? Number(priority_order) : 1,
     notify_on_critical === false ? 0 : 1,
     now,
   );
   insertAuditLog(user.organization_id, 'EMERGENCY_CONTACT_ADDED', cid, user.email, `Added ${name.trim()}`);
   const created = db.prepare('SELECT * FROM emergency_contacts WHERE contact_id = ?').get(cid) as Record<string, unknown>;
-  res.status(201).json({ contact: { ...created, notify_on_critical: Boolean(created.notify_on_critical) } });
+  res.status(201).json({ contact: { ...created, phone: phone.trim(), notify_on_critical: Boolean(created.notify_on_critical) } });
 });
 
 app.delete('/api/profile/contacts/:contactId', requireAuth('profile:manage'), (req: AuthedRequest, res) => {
@@ -834,8 +1331,8 @@ app.post('/api/crash-sense/events/:eventId/confirm', requireAuth('crash_sense:ev
     res.status(404).json({ error: 'CrashSense event not found.' });
     return;
   }
-  if (!assertOrgAccess(user, String(eventRow.organization_id), 'crash_sense_event')) {
-    res.status(403).json({ error: 'Organization access denied.' });
+  if (!assertCrashEventAccess(user, eventRow)) {
+    res.status(403).json({ error: 'CrashSense event access denied.' });
     return;
   }
   if (String(eventRow.confirmation_status) !== 'PENDING_CONFIRMATION') {
@@ -868,18 +1365,23 @@ app.post('/api/crash-sense/events/:eventId/confirm', requireAuth('crash_sense:ev
 
   const incId = `INC-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
   const priority = String(eventRow.classification) === 'MEDIUM_SEVERITY' ? 'HIGH' : 'MEDIUM';
+  const evtOrgId = String(eventRow.organization_id);
+  const evtLat = Number(eventRow.latitude ?? 0);
+  const evtLon = Number(eventRow.longitude ?? 0);
+  const coordsEnc = encryptCoords(evtLat, evtLon, `incidents|${incId}|${evtOrgId}|coords`);
   db.prepare(
     `INSERT INTO incidents (
-      incident_id, organization_id, victim_user_id, status, priority, latitude, longitude, speed, impact_score,
+      incident_id, organization_id, victim_user_id, status, priority, latitude, longitude, coords_enc, speed, impact_score,
       airbag_status, crash_sensor_triggered, source, is_simulation, disclaimer, notes, created_at, updated_at
-    ) VALUES (?, ?, ?, 'INCIDENT_CREATED', ?, ?, ?, 0, ?, 'unknown', 0, 'crash_sense_confirmed', ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, 'INCIDENT_CREATED', ?, ?, ?, ?, 0, ?, 'unknown', 0, 'crash_sense_confirmed', ?, ?, ?, ?, ?)`,
   ).run(
     incId,
-    String(eventRow.organization_id),
+    evtOrgId,
     eventRow.user_id ? String(eventRow.user_id) : user.user_id,
     priority,
-    Number(eventRow.latitude ?? 0),
-    Number(eventRow.longitude ?? 0),
+    coarsenCoord(evtLat),
+    coarsenCoord(evtLon),
+    coordsEnc,
     Number(eventRow.score || 45),
     Number(eventRow.is_simulation),
     `Confirmed ${String(eventRow.classification)} event escalated to emergency queue.`,
@@ -905,10 +1407,16 @@ app.post('/api/crash-sense/events/:eventId/confirm', requireAuth('crash_sense:ev
 });
 
 app.get('/api/crash-sense/events', requireAuth('crash_sense:read'), (req: AuthedRequest, res) => {
+  const user = req.authUser!;
   const orgId = resolveTargetOrg(req);
-  const rows = db
-    .prepare('SELECT * FROM crash_sense_events WHERE organization_id = ? ORDER BY timestamp DESC LIMIT 50')
-    .all(orgId) as Array<Record<string, unknown>>;
+  const rows =
+    user.role === 'PUBLIC_USER'
+      ? (db
+          .prepare('SELECT * FROM crash_sense_events WHERE organization_id = ? AND user_id = ? ORDER BY timestamp DESC LIMIT 50')
+          .all(orgId, user.user_id) as Array<Record<string, unknown>>)
+      : (db
+          .prepare('SELECT * FROM crash_sense_events WHERE organization_id = ? ORDER BY timestamp DESC LIMIT 50')
+          .all(orgId) as Array<Record<string, unknown>>);
   res.json({ events: rows.map(formatCrashEvent) });
 });
 
@@ -929,18 +1437,20 @@ app.post('/api/incidents/sos', requireAuth('incident:simulate'), async (req: Aut
   const lon = longitude;
   const now = new Date().toISOString();
   const incId = `SOS-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  const coordsEnc = encryptCoords(lat, lon, `incidents|${incId}|${orgId}|coords`);
 
   db.prepare(
     `INSERT INTO incidents (
-      incident_id, organization_id, victim_user_id, status, priority, latitude, longitude, speed, impact_score,
+      incident_id, organization_id, victim_user_id, status, priority, latitude, longitude, coords_enc, speed, impact_score,
       airbag_status, crash_sensor_triggered, source, is_simulation, disclaimer, notes, created_at, updated_at
-    ) VALUES (?, ?, ?, 'INCIDENT_CREATED', 'CRITICAL', ?, ?, 0, 95.0, 'unknown', 0, 'manual_sos', ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, 'INCIDENT_CREATED', 'CRITICAL', ?, ?, ?, 0, 95.0, 'unknown', 0, 'manual_sos', ?, ?, ?, ?, ?)`,
   ).run(
     incId,
     orgId,
     user.user_id,
-    lat,
-    lon,
+    coarsenCoord(lat),
+    coarsenCoord(lon),
+    coordsEnc,
     is_simulation === false ? 0 : 1,
     'Manual SOS operates independently of Gemini AI.',
     notes || 'Manual SOS triggered from RescueNet Responder App.',
@@ -948,7 +1458,7 @@ app.post('/api/incidents/sos', requireAuth('incident:simulate'), async (req: Aut
     now,
   );
 
-  insertAuditLog(orgId, 'MANUAL_SOS_CREATED', incId, user.email, `Coordinates (${lat.toFixed(4)}, ${lon.toFixed(4)})`);
+  insertAuditLog(orgId, 'MANUAL_SOS_CREATED', incId, user.email, 'Manual SOS incident created');
 
   const orchestration = await triggerEmergencyOrchestration({
     organizationId: orgId,
@@ -975,8 +1485,9 @@ app.get('/api/incidents', requireAuth(), (req: AuthedRequest, res) => {
       : (db
           .prepare('SELECT * FROM incidents WHERE organization_id = ? ORDER BY created_at DESC LIMIT 100')
           .all(orgId) as Array<Record<string, unknown>>);
+  const authorized = rows.filter((row) => canAccessIncident(user, row));
   res.json({
-    incidents: rows.map(formatIncidentRow),
+    incidents: authorized.map((row) => formatIncidentForUser(user, row)),
   });
 });
 
@@ -989,11 +1500,11 @@ app.get('/api/incidents/:incidentId', requireAuth(), (req: AuthedRequest, res) =
     res.status(404).json({ error: 'Incident not found.' });
     return;
   }
-  if (!assertOrgAccess(user, String(row.organization_id), 'incident')) {
-    res.status(403).json({ error: 'Organization access denied.' });
+  if (!canAccessIncident(user, row)) {
+    res.status(403).json({ error: 'Incident access denied.' });
     return;
   }
-  res.json({ incident: formatIncidentRow(row) });
+  res.json({ incident: formatIncidentForUser(user, row) });
 });
 
 app.patch('/api/incidents/:incidentId/status', requireAuth('incident:update_status'), (req: AuthedRequest, res) => {
@@ -1032,6 +1543,33 @@ app.get('/api/sms-notifications', requireAuth(), (req: AuthedRequest, res) => {
   const orgId = resolveTargetOrg(req);
   const incidentId = typeof req.query.incident_id === 'string' ? req.query.incident_id.trim() : '';
 
+  if (user.role === 'PUBLIC_USER') {
+    const rows = incidentId
+      ? (db
+          .prepare(
+            `SELECT s.* FROM sms_notifications s
+             JOIN incidents i ON i.incident_id = s.incident_id
+             WHERE s.incident_id = ? AND s.organization_id = ? AND i.organization_id = ? AND i.victim_user_id = ?
+             ORDER BY s.created_at DESC`,
+          )
+          .all(incidentId, orgId, orgId, user.user_id) as Array<Record<string, unknown>>)
+      : (db
+          .prepare(
+            `SELECT s.* FROM sms_notifications s
+             JOIN incidents i ON i.incident_id = s.incident_id
+             WHERE s.organization_id = ? AND i.organization_id = ? AND i.victim_user_id = ?
+             ORDER BY s.created_at DESC LIMIT 100`,
+          )
+          .all(orgId, orgId, user.user_id) as Array<Record<string, unknown>>);
+    res.json({ notifications: rows });
+    return;
+  }
+
+  if (!user.permissions.includes('admin:monitoring')) {
+    res.status(403).json({ error: 'Permission admin:monitoring is required.' });
+    return;
+  }
+
   let rows: Array<Record<string, unknown>>;
   if (incidentId) {
     rows = db
@@ -1046,7 +1584,25 @@ app.get('/api/sms-notifications', requireAuth(), (req: AuthedRequest, res) => {
       .prepare('SELECT * FROM sms_notifications WHERE organization_id = ? ORDER BY created_at DESC LIMIT 100')
       .all(orgId) as Array<Record<string, unknown>>;
   }
-  res.json({ notifications: rows });
+  res.json({
+    notifications: rows.map((r) => {
+      const nid = String(r.notification_id);
+      const norg = String(r.organization_id);
+      const safeSmsDecrypt = (field: string, val: unknown): string => {
+        try {
+          return decryptField(String(val ?? ''), `sms_notifications|${nid}|${norg}|${field}`);
+        } catch {
+          return '[Protected/Unavailable]';
+        }
+      };
+      return {
+        ...r,
+        recipient_phone: safeSmsDecrypt('recipient_phone', r.recipient_phone),
+        message_body: safeSmsDecrypt('message_body', r.message_body),
+        maps_link: safeSmsDecrypt('maps_link', r.maps_link),
+      };
+    }),
+  });
 });
 
 app.post('/api/admin/sms/:notificationId/acknowledge', requireAuth('admin:monitoring'), (req: AuthedRequest, res) => {
@@ -1080,6 +1636,19 @@ app.post('/api/admin/sms/:notificationId/acknowledge', requireAuth('admin:monito
 });
 
 // --- RescueMesh Relay & Volunteer Network ---
+app.get('/api/rescue-mesh/session-key', requireAuth('rescue_mesh:relay'), (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const version = getActiveKeyVersion();
+  const orgKey = deriveOrgMeshKey(user.organization_id, version);
+  res.json({
+    key_id: `org-mesh-${version}`,
+    version,
+    algorithm: 'AES-256-GCM',
+    organization_id: user.organization_id,
+    key_b64: orgKey.toString('base64'),
+  });
+});
+
 app.post('/api/rescue-mesh/relay', requireAuth('rescue_mesh:relay'), async (req: AuthedRequest, res) => {
   const user = req.authUser!;
   const orgId = resolveTargetOrg(req);
@@ -1096,7 +1665,7 @@ app.post('/api/rescue-mesh/relay', requireAuth('rescue_mesh:relay'), async (req:
     ttl: number;
     transport_mode: string;
     is_simulation?: boolean;
-    encryption_metadata?: { algorithm?: string; nonce_b64?: string; key_id?: string };
+    encryption_metadata?: { algorithm?: string; version?: string; nonce_b64?: string; key_id?: string };
     ciphertext_b64?: string;
   };
 
@@ -1109,25 +1678,85 @@ app.post('/api/rescue-mesh/relay', requireAuth('rescue_mesh:relay'), async (req:
     res.status(400).json({ error: 'Invalid packet_id, created_at, or hop_count > ttl.' });
     return;
   }
-  if (packet.encryption_metadata?.algorithm !== 'AES-256-GCM' || !packet.encryption_metadata?.nonce_b64 || !packet.ciphertext_b64) {
+  if (
+    packet.encryption_metadata?.algorithm !== 'AES-256-GCM' ||
+    !packet.encryption_metadata?.nonce_b64 ||
+    !packet.ciphertext_b64
+  ) {
     res.status(400).json({ error: 'Valid AES-256-GCM encryption_metadata and ciphertext_b64 are required.' });
     return;
   }
 
+  let decryptedPayload: Record<string, unknown>;
+  try {
+    decryptedPayload = decryptRescueMeshPacketPayload({
+      organizationId: orgId,
+      packetId: packet.packet_id,
+      version: packet.encryption_metadata.version || 'v1',
+      nonceB64: packet.encryption_metadata.nonce_b64,
+      ciphertextB64: packet.ciphertext_b64,
+    });
+  } catch (err) {
+    insertSecurityEvent(
+      'RESCUEMESH_CRYPTO_INVALID',
+      `Rejected unauthenticated/corrupted RescueMesh packet ${packet.packet_id}: ${err instanceof Error ? err.message : 'decrypt error'}`,
+      orgId,
+      user.user_id,
+      user.email,
+    );
+    res.status(400).json({ error: 'RescueMesh AES-256-GCM authentication or decryption failed.' });
+    return;
+  }
+
+  const atRestCiphertext = encryptField(
+    JSON.stringify(decryptedPayload),
+    `rescue_mesh_packets|${packet.packet_id}|${orgId}`,
+  );
+
+  const packetOwner = db
+    .prepare('SELECT organization_id FROM rescue_mesh_packets WHERE packet_id = ?')
+    .get(packet.packet_id) as { organization_id: string } | undefined;
+  if (packetOwner && packetOwner.organization_id !== orgId) {
+    insertSecurityEvent(
+      'TENANT_ACCESS_DENIED',
+      `Cross-organization RescueMesh packet collision blocked for ${packet.packet_id}`,
+      user.organization_id,
+      user.user_id,
+      user.email,
+    );
+    res.status(409).json({ error: 'Packet identifier conflict.' });
+    return;
+  }
+
   const existing = db
-    .prepare('SELECT * FROM rescue_mesh_packets WHERE packet_id = ?')
-    .get(packet.packet_id) as Record<string, unknown> | undefined;
+    .prepare('SELECT * FROM rescue_mesh_packets WHERE packet_id = ? AND organization_id = ?')
+    .get(packet.packet_id, orgId) as Record<string, unknown> | undefined;
 
   const now = new Date().toISOString();
   if (existing) {
-    db.prepare('UPDATE rescue_mesh_packets SET duplicate_count = duplicate_count + 1 WHERE packet_id = ?').run(
+    db.prepare('UPDATE rescue_mesh_packets SET duplicate_count = duplicate_count + 1 WHERE packet_id = ? AND organization_id = ?').run(
       packet.packet_id,
+      orgId,
     );
-    const updated = db.prepare('SELECT * FROM rescue_mesh_packets WHERE packet_id = ?').get(packet.packet_id) as Record<
-      string,
-      unknown
-    >;
+    const updated = db
+      .prepare('SELECT * FROM rescue_mesh_packets WHERE packet_id = ? AND organization_id = ?')
+      .get(packet.packet_id, orgId) as Record<string, unknown>;
     res.json({ outcome: 'DEDUPLICATED', packet: formatPacket(updated), orchestration: null });
+    return;
+  }
+
+  const incidentOwner = db
+    .prepare('SELECT organization_id FROM incidents WHERE incident_id = ?')
+    .get(packet.incident_id) as { organization_id: string } | undefined;
+  if (incidentOwner && incidentOwner.organization_id !== orgId) {
+    insertSecurityEvent(
+      'TENANT_ACCESS_DENIED',
+      `Cross-organization RescueMesh incident collision blocked for ${packet.incident_id}`,
+      user.organization_id,
+      user.user_id,
+      user.email,
+    );
+    res.status(409).json({ error: 'Incident identifier conflict.' });
     return;
   }
 
@@ -1135,20 +1764,25 @@ app.post('/api/rescue-mesh/relay', requireAuth('rescue_mesh:relay'), async (req:
   const isExpired = Number.isNaN(ageSec) || ageSec > 3600 || packet.ttl <= 0;
   const deliveryStatus = isExpired ? 'EXPIRED' : 'ACKNOWLEDGED';
 
+  const pktLat = Number(packet.latitude ?? 0);
+  const pktLon = Number(packet.longitude ?? 0);
+  const pktCoordsEnc = encryptCoords(pktLat, pktLon, `rescue_mesh_packets|${packet.packet_id}|${orgId}|coords`);
+
   db.prepare(
     `INSERT INTO rescue_mesh_packets (
-      packet_id, organization_id, incident_id, sender_device_id, created_at, latitude, longitude,
+      packet_id, organization_id, incident_id, sender_device_id, created_at, latitude, longitude, coords_enc,
       severity, classification, hop_count, ttl, delivery_status, transport_mode, is_simulation,
       duplicate_count, relayed_by, acknowledged_at, encryption_metadata_json, ciphertext_b64
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
   ).run(
     packet.packet_id,
     orgId,
     packet.incident_id,
     packet.sender_device_id,
     packet.created_at,
-    Number(packet.latitude ?? 0),
-    Number(packet.longitude ?? 0),
+    coarsenCoord(pktLat),
+    coarsenCoord(pktLon),
+    pktCoordsEnc,
     packet.severity || 'CRITICAL',
     packet.classification || 'OFFLINE_SOS',
     packet.hop_count,
@@ -1158,26 +1792,30 @@ app.post('/api/rescue-mesh/relay', requireAuth('rescue_mesh:relay'), async (req:
     packet.is_simulation === false ? 0 : 1,
     user.email,
     isExpired ? null : now,
-    JSON.stringify(packet.encryption_metadata),
-    packet.ciphertext_b64,
+    JSON.stringify({ ...packet.encryption_metadata, version: packet.encryption_metadata.version || 'v1', verified: true }),
+    atRestCiphertext,
   );
 
   let orchestration = null;
   if (!isExpired) {
-    const existingInc = db.prepare('SELECT 1 FROM incidents WHERE incident_id = ?').get(packet.incident_id);
+    const existingInc = db
+      .prepare('SELECT 1 FROM incidents WHERE incident_id = ? AND organization_id = ?')
+      .get(packet.incident_id, orgId);
     if (!existingInc) {
+      const incCoordsEnc = encryptCoords(pktLat, pktLon, `incidents|${packet.incident_id}|${orgId}|coords`);
       db.prepare(
         `INSERT INTO incidents (
-          incident_id, organization_id, victim_user_id, status, priority, latitude, longitude, speed, impact_score,
+          incident_id, organization_id, victim_user_id, status, priority, latitude, longitude, coords_enc, speed, impact_score,
           airbag_status, crash_sensor_triggered, source, is_simulation, disclaimer, notes, created_at, updated_at
-        ) VALUES (?, ?, ?, 'INCIDENT_CREATED', ?, ?, ?, 0, 88.0, 'unknown', 0, 'rescue_mesh_relay', ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, 'INCIDENT_CREATED', ?, ?, ?, ?, 0, 88.0, 'unknown', 0, 'rescue_mesh_relay', ?, ?, ?, ?, ?)`,
       ).run(
         packet.incident_id,
         orgId,
         user.user_id,
         packet.severity || 'CRITICAL',
-        Number(packet.latitude ?? 0),
-        Number(packet.longitude ?? 0),
+        coarsenCoord(pktLat),
+        coarsenCoord(pktLon),
+        incCoordsEnc,
         packet.is_simulation === false ? 0 : 1,
         'Relayed via RescueMesh AES-256-GCM offline queue.',
         `Relayed offline packet ${packet.packet_id} from ${packet.sender_device_id}.`,
@@ -1198,16 +1836,27 @@ app.post('/api/rescue-mesh/relay', requireAuth('rescue_mesh:relay'), async (req:
   insertAuditLog(orgId, 'RESCUEMESH_PACKET_RELAYED', packet.packet_id, user.email, `Status=${deliveryStatus}`);
   broadcastOrgEvent(orgId, 'rescue_mesh:relayed', { packet_id: packet.packet_id });
 
-  const saved = db.prepare('SELECT * FROM rescue_mesh_packets WHERE packet_id = ?').get(packet.packet_id) as Record<
-    string,
-    unknown
-  >;
+  const saved = db
+    .prepare('SELECT * FROM rescue_mesh_packets WHERE packet_id = ? AND organization_id = ?')
+    .get(packet.packet_id, orgId) as Record<string, unknown>;
   res.json({ outcome: deliveryStatus, packet: formatPacket(saved), orchestration });
 });
 
 function formatPacket(r: Record<string, unknown>) {
+  let latitude = Number(r.latitude ?? 0);
+  let longitude = Number(r.longitude ?? 0);
+  try {
+    const exact = decryptCoords(r, `rescue_mesh_packets|${String(r.packet_id)}|${String(r.organization_id)}|coords`);
+    latitude = exact.latitude;
+    longitude = exact.longitude;
+  } catch {
+    // Fall back to coarse coordinates
+  }
+  const { coords_enc: _omitCoordsEnc, ...rest } = r;
   return {
-    ...r,
+    ...rest,
+    latitude,
+    longitude,
     is_simulation: Boolean(r.is_simulation),
     encryption_metadata: JSON.parse(String(r.encryption_metadata_json || '{}')),
   };
@@ -1296,20 +1945,17 @@ app.get('/api/volunteers/assignments', requireAuth('volunteer:discover'), (req: 
 
   let rows: Array<Record<string, unknown>>;
   if (user.role === 'VOLUNTEER') {
-    const vol = db.prepare('SELECT volunteer_id FROM volunteers WHERE user_id = ?').get(user.user_id) as
-      | { volunteer_id: string }
-      | undefined;
-    const vid = vol?.volunteer_id || user.volunteer_id || '';
+    const vid = resolveVolunteerIdForUser(user) || '';
     rows = db
       .prepare(
         `SELECT va.*, v.full_name AS volunteer_name
          FROM volunteer_assignments va
          JOIN volunteers v ON v.volunteer_id = va.volunteer_id
-         WHERE va.volunteer_id = ?
+         WHERE va.volunteer_id = ? AND va.organization_id = ?
          ORDER BY va.updated_at DESC LIMIT 30`,
       )
-      .all(vid) as Array<Record<string, unknown>>;
-  } else {
+      .all(vid, user.organization_id) as Array<Record<string, unknown>>;
+  } else if (user.role === 'SUPER_ADMIN' || user.role === 'ORG_ADMIN' || user.role === 'DISPATCHER') {
     rows = db
       .prepare(
         `SELECT va.*, v.full_name AS volunteer_name
@@ -1319,12 +1965,15 @@ app.get('/api/volunteers/assignments', requireAuth('volunteer:discover'), (req: 
          ORDER BY va.updated_at DESC LIMIT 50`,
       )
       .all(orgId) as Array<Record<string, unknown>>;
+  } else {
+    res.status(403).json({ error: 'Not authorized to view volunteer assignments.' });
+    return;
   }
 
   const enriched = rows.map((r) => {
-    const inc = db.prepare('SELECT * FROM incidents WHERE incident_id = ?').get(String(r.incident_id)) as
-      | Record<string, unknown>
-      | undefined;
+    const inc = db
+      .prepare('SELECT * FROM incidents WHERE incident_id = ? AND organization_id = ?')
+      .get(String(r.incident_id), String(r.organization_id)) as Record<string, unknown> | undefined;
     // Privacy rule: volunteer only sees necessary scene summary after request
     const safeInc = inc
       ? {
@@ -1356,8 +2005,8 @@ app.post('/api/volunteers/assignments/:assignmentId/respond', requireAuth('volun
     res.status(404).json({ error: 'Volunteer assignment not found.' });
     return;
   }
-  if (!assertOrgAccess(user, String(row.organization_id), 'volunteer_assignment')) {
-    res.status(403).json({ error: 'Organization access denied.' });
+  if (!assertVolunteerAssignmentAccess(user, row)) {
+    res.status(403).json({ error: 'Volunteer assignment access denied.' });
     return;
   }
   const { status, notes } = req.body as {
@@ -1369,21 +2018,20 @@ app.post('/api/volunteers/assignments/:assignmentId/respond', requireAuth('volun
     return;
   }
   const now = new Date().toISOString();
-  db.prepare('UPDATE volunteer_assignments SET status = ?, notes = COALESCE(?, notes), updated_at = ? WHERE assignment_id = ?').run(
-    status,
-    notes ?? null,
-    now,
-    req.params.assignmentId,
-  );
+  db.prepare(
+    'UPDATE volunteer_assignments SET status = ?, notes = COALESCE(?, notes), updated_at = ? WHERE assignment_id = ? AND organization_id = ?',
+  ).run(status, notes ?? null, now, req.params.assignmentId, String(row.organization_id));
   if (status === 'ACCEPTED' || status === 'ARRIVED') {
-    db.prepare("UPDATE volunteers SET availability = 'BUSY', updated_at = ? WHERE volunteer_id = ?").run(
+    db.prepare("UPDATE volunteers SET availability = 'BUSY', updated_at = ? WHERE volunteer_id = ? AND organization_id = ?").run(
       now,
       String(row.volunteer_id),
+      String(row.organization_id),
     );
   } else if (status === 'COMPLETED' || status === 'REJECTED') {
-    db.prepare("UPDATE volunteers SET availability = 'ONLINE', updated_at = ? WHERE volunteer_id = ?").run(
+    db.prepare("UPDATE volunteers SET availability = 'ONLINE', updated_at = ? WHERE volunteer_id = ? AND organization_id = ?").run(
       now,
       String(row.volunteer_id),
+      String(row.organization_id),
     );
   }
 
@@ -2177,12 +2825,8 @@ app.patch('/api/hospitals/:hospitalId/capacity', requireAuth('hospital:capacity_
     res.status(404).json({ error: 'Hospital not found.' });
     return;
   }
-  if (!assertOrgAccess(user, String(hosp.organization_id), 'hospital')) {
-    res.status(403).json({ error: 'Organization access denied.' });
-    return;
-  }
-  if (user.hospital_id && user.hospital_id !== req.params.hospitalId && user.role !== 'SUPER_ADMIN') {
-    res.status(403).json({ error: `Hospital account restricted to ${user.hospital_id}.` });
+  if (!assertHospitalAccess(user, req.params.hospitalId, hosp)) {
+    res.status(403).json({ error: 'Hospital access denied.' });
     return;
   }
   const {
@@ -2257,12 +2901,8 @@ app.get('/api/hospitals/:hospitalId/incoming', requireAuth('hospital:read'), (re
     res.status(404).json({ error: 'Hospital not found.' });
     return;
   }
-  if (!assertOrgAccess(user, String(hosp.organization_id), 'hospital')) {
-    res.status(403).json({ error: 'Organization access denied.' });
-    return;
-  }
-  if (user.hospital_id && user.hospital_id !== req.params.hospitalId && user.role !== 'SUPER_ADMIN') {
-    res.status(403).json({ error: `Hospital account restricted to ${user.hospital_id}.` });
+  if (!assertHospitalAccess(user, req.params.hospitalId, hosp)) {
+    res.status(403).json({ error: 'Hospital access denied.' });
     return;
   }
 
@@ -2323,8 +2963,17 @@ app.post('/api/hospitals/:hospitalId/incidents/:incidentId/respond', requireAuth
   const response_status = body.response_status || body.decision;
   const rejection_reason = body.rejection_reason;
   const hosp = db.prepare('SELECT * FROM hospitals WHERE hospital_id = ?').get(hospitalId) as Record<string, unknown> | undefined;
-  if (!hosp || !assertOrgAccess(user, String(hosp.organization_id), 'hospital')) {
+  if (!hosp) {
+    res.status(404).json({ error: 'Hospital not found.' });
+    return;
+  }
+  const hospOrgId = String(hosp.organization_id);
+  if (!assertHospitalAccess(user, hospitalId, hosp)) {
     res.status(403).json({ error: 'Hospital access denied.' });
+    return;
+  }
+  if (!isIncidentAssignedToHospital(hospitalId, incidentId, hospOrgId)) {
+    res.status(403).json({ error: 'Incident is not assigned to this hospital.' });
     return;
   }
   if (!response_status || !['ACKNOWLEDGED', 'ACCEPTED', 'REJECTED', 'ARRIVED'].includes(response_status)) {
@@ -2341,21 +2990,24 @@ app.post('/api/hospitals/:hospitalId/incidents/:incidentId/respond', requireAuth
     `UPDATE hospital_incident_responses
      SET response_status = ?, rejection_reason = ?, responded_by = ?,
          acknowledged_by = COALESCE(acknowledged_by, ?), updated_at = ?
-     WHERE hospital_id = ? AND incident_id = ?`,
-  ).run(response_status, rejection_reason || null, user.email, user.email, now, hospitalId, incidentId);
+     WHERE hospital_id = ? AND incident_id = ? AND organization_id = ?`,
+  ).run(response_status, rejection_reason || null, user.email, user.email, now, hospitalId, incidentId, hospOrgId);
 
   const orch = db
-    .prepare('SELECT * FROM orchestration_workflows WHERE incident_id = ? ORDER BY updated_at DESC LIMIT 1')
-    .get(incidentId) as Record<string, unknown> | undefined;
+    .prepare('SELECT * FROM orchestration_workflows WHERE incident_id = ? AND organization_id = ? ORDER BY updated_at DESC LIMIT 1')
+    .get(incidentId, hospOrgId) as Record<string, unknown> | undefined;
 
   if (response_status === 'REJECTED') {
-    const inc = db.prepare('SELECT * FROM incidents WHERE incident_id = ?').get(incidentId) as Record<string, unknown>;
-    const altHosp = findBestHospital(String(hosp.organization_id), Number(inc.latitude), Number(inc.longitude), [hospitalId]);
+    const inc = db
+      .prepare('SELECT * FROM incidents WHERE incident_id = ? AND organization_id = ?')
+      .get(incidentId, hospOrgId) as Record<string, unknown>;
+    const altHosp = findBestHospital(hospOrgId, Number(inc.latitude), Number(inc.longitude), [hospitalId]);
     if (altHosp) {
-      db.prepare('UPDATE incidents SET assigned_hospital_id = ?, updated_at = ? WHERE incident_id = ?').run(
+      db.prepare('UPDATE incidents SET assigned_hospital_id = ?, updated_at = ? WHERE incident_id = ? AND organization_id = ?').run(
         String(altHosp.hospital_id),
         now,
         incidentId,
+        hospOrgId,
       );
       db.prepare(
         `INSERT OR IGNORE INTO hospital_incident_responses (
@@ -2403,31 +3055,45 @@ app.post('/api/hospitals/:hospitalId/incidents/:incidentId/handover-ack', requir
   const { hospitalId, incidentId } = req.params;
   const { sbar_summary } = req.body as { sbar_summary?: Record<string, string> };
   const hosp = db.prepare('SELECT * FROM hospitals WHERE hospital_id = ?').get(hospitalId) as Record<string, unknown> | undefined;
-  if (!hosp || !assertOrgAccess(user, String(hosp.organization_id), 'hospital')) {
+  if (!hosp) {
+    res.status(404).json({ error: 'Hospital not found.' });
+    return;
+  }
+  const hospOrgId = String(hosp.organization_id);
+  if (!assertHospitalAccess(user, hospitalId, hosp)) {
     res.status(403).json({ error: 'Hospital access denied.' });
+    return;
+  }
+  if (!isIncidentAssignedToHospital(hospitalId, incidentId, hospOrgId)) {
+    res.status(403).json({ error: 'Incident is not assigned to this hospital.' });
     return;
   }
   const now = new Date().toISOString();
   db.prepare(
     `UPDATE hospital_incident_responses
      SET handover_acknowledged_at = ?, handover_sbar_json = ?, response_status = 'ARRIVED', updated_at = ?
-     WHERE hospital_id = ? AND incident_id = ?`,
-  ).run(now, JSON.stringify(sbar_summary || {}), now, hospitalId, incidentId);
-  db.prepare("UPDATE incidents SET status = 'RESOLVED', updated_at = ? WHERE incident_id = ?").run(now, incidentId);
+     WHERE hospital_id = ? AND incident_id = ? AND organization_id = ?`,
+  ).run(now, JSON.stringify(sbar_summary || {}), now, hospitalId, incidentId, hospOrgId);
+  db.prepare("UPDATE incidents SET status = 'RESOLVED', updated_at = ? WHERE incident_id = ? AND organization_id = ?").run(
+    now,
+    incidentId,
+    hospOrgId,
+  );
 
-  const inc = db.prepare('SELECT assigned_ambulance_id FROM incidents WHERE incident_id = ?').get(incidentId) as
-    | { assigned_ambulance_id: string | null }
-    | undefined;
+  const inc = db
+    .prepare('SELECT assigned_ambulance_id FROM incidents WHERE incident_id = ? AND organization_id = ?')
+    .get(incidentId, hospOrgId) as { assigned_ambulance_id: string | null } | undefined;
   if (inc?.assigned_ambulance_id) {
-    db.prepare("UPDATE ambulances SET status = 'AVAILABLE', updated_at = ? WHERE ambulance_id = ?").run(
+    db.prepare("UPDATE ambulances SET status = 'AVAILABLE', updated_at = ? WHERE ambulance_id = ? AND organization_id = ?").run(
       now,
       inc.assigned_ambulance_id,
+      hospOrgId,
     );
   }
 
   const orch = db
-    .prepare('SELECT * FROM orchestration_workflows WHERE incident_id = ? ORDER BY updated_at DESC LIMIT 1')
-    .get(incidentId) as Record<string, unknown> | undefined;
+    .prepare('SELECT * FROM orchestration_workflows WHERE incident_id = ? AND organization_id = ? ORDER BY updated_at DESC LIMIT 1')
+    .get(incidentId, hospOrgId) as Record<string, unknown> | undefined;
   if (orch) {
     db.prepare(
       "UPDATE orchestration_workflows SET previous_stage = ?, current_stage = 'INCIDENT_RESOLVED', updated_at = ? WHERE orchestration_id = ?",
@@ -2601,8 +3267,65 @@ app.post('/api/admin/users', requireAuth('admin:users_manage'), (req: AuthedRequ
   res.status(201).json({ user: getUserProfileByRow(created) });
 });
 
+app.post('/api/admin/invites', requireAuth('admin:users_manage'), (req: AuthedRequest, res) => {
+  const actor = req.authUser!;
+  const { role, organization_id, expires_in_hours } = req.body as {
+    role?: unknown;
+    organization_id?: unknown;
+    expires_in_hours?: unknown;
+  };
+
+  const targetRole = (typeof role === 'string' ? role.trim() : '').toUpperCase();
+  const invitableRoles = new Set(['AMBULANCE_DRIVER', 'HOSPITAL_CLINICIAN', 'VOLUNTEER', 'PUBLIC_USER']);
+  if (!invitableRoles.has(targetRole)) {
+    res.status(400).json({ error: 'Invitation role must be AMBULANCE_DRIVER, HOSPITAL_CLINICIAN, VOLUNTEER, or PUBLIC_USER.' });
+    return;
+  }
+
+  const requestedOrg = typeof organization_id === 'string' ? organization_id.trim() : '';
+  if (requestedOrg && actor.role !== 'SUPER_ADMIN' && requestedOrg !== actor.organization_id) {
+    res.status(403).json({ error: 'Only SUPER_ADMIN can issue invitations for another organization.' });
+    return;
+  }
+  const targetOrg = actor.role === 'SUPER_ADMIN' && requestedOrg ? requestedOrg : actor.organization_id;
+  const orgExists = db.prepare('SELECT 1 FROM organizations WHERE organization_id = ?').get(targetOrg);
+  if (!orgExists) {
+    res.status(404).json({ error: 'Target organization not found.' });
+    return;
+  }
+
+  const ttlHours =
+    typeof expires_in_hours === 'number' && Number.isFinite(expires_in_hours) && expires_in_hours > 0 && expires_in_hours <= 168
+      ? expires_in_hours
+      : 24;
+  const inviteId = `INV-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const rawToken = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = hashInviteToken(rawToken);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + ttlHours * 3600_000).toISOString();
+
+  db.prepare(
+    `INSERT INTO registration_invites (
+      invite_id, token_hash, organization_id, role, created_by, expires_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(inviteId, tokenHash, targetOrg, targetRole, actor.email, expiresAt, now.toISOString());
+
+  insertAuditLog(targetOrg, 'REGISTRATION_INVITE_CREATED', inviteId, actor.email, `Role=${targetRole}`);
+  res.status(201).json({
+    invite_id: inviteId,
+    invite_token: rawToken,
+    organization_id: targetOrg,
+    role: targetRole,
+    expires_at: expiresAt,
+  });
+});
+
 app.patch('/api/admin/users/:userId/status', requireAuth('admin:users_manage'), (req: AuthedRequest, res) => {
   const actor = req.authUser!;
+  if (req.params.userId === actor.user_id) {
+    res.status(400).json({ error: 'Administrators cannot modify their own active account status.' });
+    return;
+  }
   const target = db.prepare('SELECT * FROM users WHERE user_id = ?').get(req.params.userId) as
     | Record<string, unknown>
     | undefined;
@@ -2610,22 +3333,43 @@ app.patch('/api/admin/users/:userId/status', requireAuth('admin:users_manage'), 
     res.status(404).json({ error: 'User not found.' });
     return;
   }
-  if (!assertOrgAccess(actor, String(target.organization_id), 'user')) {
+  const targetOrgId = String(target.organization_id);
+  if (!assertOrgAccess(actor, targetOrgId, 'user')) {
     res.status(403).json({ error: 'Organization access denied.' });
     return;
   }
-  const { status: nextStatus } = req.body as { status: 'ACTIVE' | 'SUSPENDED' | 'LOCKED' | 'DELETED' };
-  db.prepare('UPDATE users SET status = ?, updated_at = ? WHERE user_id = ?').run(
+  if (String(target.role) === 'SUPER_ADMIN' && actor.role !== 'SUPER_ADMIN') {
+    insertSecurityEvent(
+      'PRIVILEGE_ESCALATION_BLOCKED',
+      `User ${actor.user_id} (${actor.role}) attempted status change on SUPER_ADMIN ${req.params.userId}`,
+      targetOrgId,
+      actor.user_id,
+      actor.email,
+    );
+    res.status(403).json({ error: 'Only SUPER_ADMIN can modify a SUPER_ADMIN account.' });
+    return;
+  }
+  const { status: nextStatus } = req.body as { status?: unknown };
+  const allowedStatuses = new Set(['ACTIVE', 'SUSPENDED', 'LOCKED', 'DELETED']);
+  if (typeof nextStatus !== 'string' || !allowedStatuses.has(nextStatus)) {
+    res.status(400).json({ error: 'Status must be ACTIVE, SUSPENDED, LOCKED, or DELETED.' });
+    return;
+  }
+  db.prepare('UPDATE users SET status = ?, updated_at = ? WHERE user_id = ? AND organization_id = ?').run(
     nextStatus,
     new Date().toISOString(),
     req.params.userId,
+    targetOrgId,
   );
   insertSecurityEvent(
     'USER_STATUS_CHANGED',
     `${req.params.userId} -> ${nextStatus} by ${actor.email}`,
-    String(target.organization_id),
+    targetOrgId,
     req.params.userId,
   );
+  if (nextStatus !== 'ACTIVE') {
+    terminateUserWebSockets(req.params.userId, `Account status changed to ${nextStatus}`);
+  }
   const updated = db.prepare('SELECT * FROM users WHERE user_id = ?').get(req.params.userId) as Record<string, unknown>;
   res.json({ user: getUserProfileByRow(updated) });
 });
@@ -2661,6 +3405,7 @@ app.delete('/api/admin/users/:userId', requireAuth('admin:users_manage'), (req: 
     String(target.organization_id),
     req.params.userId,
   );
+  terminateUserWebSockets(req.params.userId, 'Account soft-deleted');
   res.json({ ok: true, user_id: req.params.userId, status: 'DELETED' });
 });
 
@@ -2691,7 +3436,7 @@ app.get('/api/admin/security-events', requireAuth('admin:security_read'), (req: 
     user.role === 'SUPER_ADMIN' && !req.query.organization_id
       ? db.prepare('SELECT * FROM security_events ORDER BY id DESC LIMIT 100').all()
       : db
-          .prepare('SELECT * FROM security_events WHERE organization_id = ? OR organization_id IS NULL ORDER BY id DESC LIMIT 100')
+          .prepare('SELECT * FROM security_events WHERE organization_id = ? ORDER BY id DESC LIMIT 100')
           .all(orgId);
   res.json({ events });
 });
@@ -2817,8 +3562,29 @@ app.post('/api/ai/incident-summary', requireAuth('ai:summary'), async (req: Auth
   res.json(result);
 });
 
+// --- Centralized Error Handler (Never leak stack traces or SQL errors) ---
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  if (!IS_PRODUCTION) {
+    console.error('[RescueNet Error]', err instanceof Error ? err.message : 'Unknown error');
+  }
+  res.status(500).json({ error: 'Internal server error.' });
+});
+
+export function validateProductionConfig(env: NodeJS.ProcessEnv = process.env): void {
+  const isProd = (env.RESCUENET_ENV || 'development').trim().toLowerCase() === 'production';
+  if (!isProd) return;
+  const rawOrigins = (env.RESCUENET_ALLOWED_ORIGINS || '').trim();
+  const appUrl = (env.APP_URL || '').trim();
+  if (rawOrigins === '*' || (!rawOrigins && (!appUrl || appUrl === 'MY_APP_URL'))) {
+    throw new Error(
+      'FATAL: RESCUENET_ALLOWED_ORIGINS (or valid APP_URL) must be explicitly configured in production without wildcards.',
+    );
+  }
+}
+
 // --- Vite Middleware / Static Production Mount ---
 async function startServer() {
+  validateProductionConfig();
   if (!IS_PRODUCTION) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -2847,4 +3613,8 @@ async function startServer() {
   });
 }
 
-startServer();
+if (process.env.RESCUENET_DISABLE_AUTO_START !== 'true') {
+  startServer();
+}
+
+export { app, server, startServer };

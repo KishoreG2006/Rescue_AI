@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
+import { encryptField } from './crypto.ts';
 import { db, getVictimSnapshot, insertAuditLog } from './db.ts';
 
 // --- CrashSense Engine ---
@@ -996,11 +997,11 @@ export async function dispatchEmergencySmsNotifications(
       organizationId,
       incidentId,
       r.name,
-      r.phone,
+      encryptField(r.phone, `sms_notifications|${nid}|${organizationId}|recipient_phone`),
       r.role,
       r.channel,
-      messageBody,
-      mapsLink,
+      encryptField(messageBody, `sms_notifications|${nid}|${organizationId}|message_body`),
+      encryptField(mapsLink, `sms_notifications|${nid}|${organizationId}|maps_link`),
       status,
       now,
     );
