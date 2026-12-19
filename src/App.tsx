@@ -242,32 +242,47 @@ export function App() {
     return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
   }, []);
 
-  // Live WebSocket connection tied strictly to real server socket state
+  // Live WebSocket connection tied strictly to short-lived single-use server ticket
   useEffect(() => {
     if (!session) return;
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws?token=${encodeURIComponent(session.access_token)}`;
-    const ws = new WebSocket(wsUrl);
-    wsRef.current = ws;
-
     let disposed = false;
-    ws.onopen = () => {
-      if (disposed) {
-        ws.close();
-        return;
+    let activeWs: WebSocket | null = null;
+
+    (async () => {
+      try {
+        const ticketRes = await apiRequest<{ ticket: string }>('/api/auth/ws-ticket', {
+          method: 'POST',
+          token: session.access_token,
+          body: { channel: 'general' },
+        });
+        if (disposed) return;
+        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const wsUrl = `${protocol}//${window.location.host}/ws?ticket=${encodeURIComponent(ticketRes.ticket)}`;
+        const ws = new WebSocket(wsUrl);
+        activeWs = ws;
+        wsRef.current = ws;
+
+        ws.onopen = () => {
+          if (disposed) {
+            ws.close();
+            return;
+          }
+          setWsConnected(true);
+        };
+        ws.onerror = () => setWsConnected(false);
+        ws.onclose = () => setWsConnected(false);
+        ws.onmessage = () => {
+          loadWorkspaceData(session);
+        };
+      } catch {
+        setWsConnected(false);
       }
-      setWsConnected(true);
-    };
-    ws.onerror = () => setWsConnected(false);
-    ws.onclose = () => setWsConnected(false);
-    ws.onmessage = () => {
-      loadWorkspaceData(session);
-    };
+    })();
 
     return () => {
       disposed = true;
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.close();
+      if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+        activeWs.close();
       }
       wsRef.current = null;
       setWsConnected(false);
@@ -1197,7 +1212,7 @@ export function App() {
       <DemoWalkthroughModal
         isOpen={demoModalOpen}
         onClose={() => setDemoModalOpen(false)}
-        onJumpToPortal={(p) => setPortal(p)}
+        onJumpToPortal={(p: PortalKey) => setPortal(p)}
       />
     </div>
   );

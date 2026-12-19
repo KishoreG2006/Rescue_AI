@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { decryptField } from './crypto.ts';
 
 const DB_PATH = process.env.RESCUENET_DB_PATH
   ? path.resolve(process.env.RESCUENET_DB_PATH)
@@ -13,9 +14,37 @@ db.exec('PRAGMA journal_mode = WAL;');
 export const ENVIRONMENT = (process.env.RESCUENET_ENV || 'development').trim().toLowerCase();
 export const IS_PRODUCTION = ENVIRONMENT === 'production';
 
-// Ephemeral fallback secret for dev; production should inject RESCUENET_JWT_SECRET via environment.
-const JWT_SECRET =
-  (process.env.RESCUENET_JWT_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+const INSECURE_JWT_PLACEHOLDERS = new Set([
+  'change-me',
+  'changeme',
+  'secret',
+  'jwt-secret',
+  'rescuenet-secret',
+  'my_jwt_secret',
+  'default',
+]);
+
+export function resolveJwtSecret(
+  envValue = process.env.RESCUENET_JWT_SECRET,
+  isProduction = IS_PRODUCTION,
+): string {
+  const trimmed = (envValue || '').trim();
+  if (isProduction) {
+    if (!trimmed || trimmed.length < 32 || INSECURE_JWT_PLACEHOLDERS.has(trimmed.toLowerCase())) {
+      throw new Error(
+        'FATAL: RESCUENET_JWT_SECRET must be set to a strong secret (>= 32 characters) in production.',
+      );
+    }
+    return trimmed;
+  }
+  return trimmed || crypto.randomBytes(32).toString('hex');
+}
+
+const JWT_SECRET = resolveJwtSecret();
+
+export function hashInviteToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
 
 export const ROLE_PERMISSION_MATRIX: Record<
   string,
@@ -200,6 +229,9 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(keyBuf, derivedBuf);
 }
 
+export const JWT_ISSUER = 'rescuenet-ai';
+export const JWT_AUDIENCE = 'rescuenet-client';
+
 export interface JwtPayload {
   sub: string;
   email: string;
@@ -208,13 +240,21 @@ export interface JwtPayload {
   ambulance_id: string | null;
   hospital_id: string | null;
   volunteer_id: string | null;
+  tv?: number;
+  iss?: string;
+  aud?: string;
   exp: number;
 }
 
-export function signToken(payload: Omit<JwtPayload, 'exp'>, ttlSeconds = 3600): string {
+export function signToken(payload: Omit<JwtPayload, 'exp' | 'iss' | 'aud'>, ttlSeconds = 3600): string {
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
   const body = Buffer.from(
-    JSON.stringify({ ...payload, exp: Math.floor(Date.now() / 1000) + ttlSeconds }),
+    JSON.stringify({
+      ...payload,
+      iss: JWT_ISSUER,
+      aud: JWT_AUDIENCE,
+      exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+    }),
   ).toString('base64url');
   const sig = crypto
     .createHmac('sha256', JWT_SECRET)
@@ -239,6 +279,9 @@ export function verifyToken(token: string): JwtPayload | null {
     }
     const decoded = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as JwtPayload;
     if (!decoded.exp || decoded.exp < Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    if (decoded.iss !== JWT_ISSUER || decoded.aud !== JWT_AUDIENCE) {
       return null;
     }
     return decoded;
@@ -577,16 +620,46 @@ export function initDatabase(): void {
   ensureColumn('hospitals', 'oxygen_available', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('hospitals', 'ot_available', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('hospitals', 'blood_bank_available', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('users', 'token_version', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('incidents', 'victim_user_id', 'TEXT');
   ensureColumn('incidents', 'crash_sensor_triggered', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('incidents', 'coords_enc', 'TEXT');
+  ensureColumn('rescue_mesh_packets', 'coords_enc', 'TEXT');
   ensureColumn('crash_sense_events', 'confirmation_deadline_at', 'TEXT');
   ensureColumn('safe_route_assignments', 'alternative_routes_json', "TEXT NOT NULL DEFAULT '[]'");
 
   db.exec(`
+    CREATE TABLE IF NOT EXISTS registration_invites (
+      invite_id TEXT PRIMARY KEY,
+      token_hash TEXT NOT NULL UNIQUE,
+      organization_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      created_by TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      used_by_user_id TEXT,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (organization_id) REFERENCES organizations(organization_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS ws_tickets (
+      ticket_id TEXT PRIMARY KEY,
+      ticket_hash TEXT NOT NULL UNIQUE,
+      user_id TEXT NOT NULL,
+      organization_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      channel TEXT NOT NULL DEFAULT 'general',
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_incidents_org_status ON incidents(organization_id, status);
     CREATE INDEX IF NOT EXISTS idx_contacts_user ON emergency_contacts(user_id);
     CREATE INDEX IF NOT EXISTS idx_sms_incident ON sms_notifications(incident_id);
     CREATE INDEX IF NOT EXISTS idx_vol_assign_inc ON volunteer_assignments(incident_id, volunteer_id);
+    CREATE INDEX IF NOT EXISTS idx_reg_invites_hash ON registration_invites(token_hash);
+    CREATE INDEX IF NOT EXISTS idx_ws_tickets_hash ON ws_tickets(ticket_hash);
   `);
 }
 
@@ -613,12 +686,19 @@ export function getVictimSnapshot(userId: string | null) {
   const med = db.prepare('SELECT * FROM medical_profiles WHERE user_id = ?').get(userId) as Record<string, unknown> | undefined;
   const cnt = (db.prepare('SELECT COUNT(*) AS cnt FROM emergency_contacts WHERE user_id = ?').get(userId) as { cnt: number }).cnt;
   if (!med) return null;
+  const safeDecrypt = (field: string, val: unknown): string => {
+    try {
+      return decryptField(String(val ?? ''), `medical_profiles|${userId}|${field}`);
+    } catch {
+      return '[Protected/Unavailable]';
+    }
+  };
   return {
     full_name: String(med.full_name),
-    blood_group: String(med.blood_group),
-    allergies: String(med.allergies),
-    conditions: String(med.conditions),
-    medications: String(med.medications),
+    blood_group: safeDecrypt('blood_group', med.blood_group),
+    allergies: safeDecrypt('allergies', med.allergies),
+    conditions: safeDecrypt('conditions', med.conditions),
+    medications: safeDecrypt('medications', med.medications),
     emergency_contacts_count: cnt,
   };
 }

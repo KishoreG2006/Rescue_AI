@@ -16,6 +16,8 @@ import {
 import { apiRequest } from '../lib/api';
 import {
   encryptRescueMeshPayload,
+  getStoredMeshKey,
+  importAndStoreNonExtractableMeshKey,
   loadOfflineQueue,
   type QueuedRescueMeshItem,
   saveOfflineQueue,
@@ -436,13 +438,33 @@ export function PublicPortal({ token, organizationId, incidents, workflows, onRe
     setStatusMessage(null);
     const packetId = `PKT-${Date.now().toString(36).toUpperCase()}`;
     const incId = `MESH-${Date.now().toString(36).slice(-5).toUpperCase()}`;
-    const encrypted = await encryptRescueMeshPayload({
-      incident_id: incId,
-      latitude: parsedLat,
-      longitude: parsedLon,
-      notes: sosNotes,
-      organization_id: organizationId,
-    });
+    let storedMeshKey = await getStoredMeshKey(organizationId);
+    if (!storedMeshKey && !simulatedOffline) {
+      try {
+        const keyRes = await apiRequest<{ key_b64: string; version?: string }>('/api/rescue-mesh/session-key', { token });
+        storedMeshKey = await importAndStoreNonExtractableMeshKey(
+          organizationId,
+          keyRes.key_b64,
+          keyRes.version || 'v1',
+        );
+      } catch {
+        // Handled below if key unavailable
+      }
+    }
+    if (!storedMeshKey) {
+      setErrorMessage('RescueMesh encryption key unavailable. Connect online briefly to provision your organization key.');
+      return;
+    }
+    const encrypted = await encryptRescueMeshPayload(
+      {
+        incident_id: incId,
+        latitude: parsedLat,
+        longitude: parsedLon,
+        notes: sosNotes,
+        organization_id: organizationId,
+      },
+      { packetId, organizationId, cryptoKey: storedMeshKey.key, version: storedMeshKey.version },
+    );
     const item: QueuedRescueMeshItem = {
       packet_id: packetId,
       incident_id: incId,
