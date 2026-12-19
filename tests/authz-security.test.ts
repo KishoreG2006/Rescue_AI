@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -484,6 +485,25 @@ test('11 & 12. RescueMesh multi-tenant packet & incident isolation', async () =>
     organization_id: ORG_B,
   });
 
+  const keyRes = await api('/api/rescue-mesh/session-key', { token: pubBOrgB.token });
+  assert.equal(keyRes.status, 200);
+  const keyBuf = Buffer.from(keyRes.data.key_b64 as string, 'base64');
+  const makeEncrypted = (packetId: string, incidentId: string) => {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', keyBuf, iv);
+    cipher.setAAD(Buffer.from(`${packetId}|${ORG_B}`, 'utf8'));
+    const ct = Buffer.concat([cipher.update(JSON.stringify({ incident_id: incidentId }), 'utf8'), cipher.final()]);
+    return {
+      encryption_metadata: {
+        algorithm: 'AES-256-GCM',
+        version: keyRes.data.version,
+        nonce_b64: iv.toString('base64'),
+        key_id: keyRes.data.key_id,
+      },
+      ciphertext_b64: Buffer.concat([ct, cipher.getAuthTag()]).toString('base64'),
+    };
+  };
+
   const pktCollision = await api('/api/rescue-mesh/relay', {
     method: 'POST',
     token: pubBOrgB.token,
@@ -499,8 +519,7 @@ test('11 & 12. RescueMesh multi-tenant packet & incident isolation', async () =>
       hop_count: 1,
       ttl: 5,
       transport_mode: 'WEB_QUEUE_RELAY',
-      encryption_metadata: { algorithm: 'AES-256-GCM', nonce_b64: 'bm9uY2U=', key_id: 'k' },
-      ciphertext_b64: 'Y2lwaGVy',
+      ...makeEncrypted('PKT-ALPHA-1', 'INC-BETA-NEW'),
     },
   });
   assert.equal(pktCollision.status, 409);
@@ -522,8 +541,7 @@ test('11 & 12. RescueMesh multi-tenant packet & incident isolation', async () =>
       hop_count: 1,
       ttl: 5,
       transport_mode: 'WEB_QUEUE_RELAY',
-      encryption_metadata: { algorithm: 'AES-256-GCM', nonce_b64: 'bm9uY2U=', key_id: 'k' },
-      ciphertext_b64: 'Y2lwaGVy',
+      ...makeEncrypted('PKT-BETA-UNIQUE', INC_A1),
     },
   });
   assert.equal(incCollision.status, 409);

@@ -229,6 +229,9 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(keyBuf, derivedBuf);
 }
 
+export const JWT_ISSUER = 'rescuenet-ai';
+export const JWT_AUDIENCE = 'rescuenet-client';
+
 export interface JwtPayload {
   sub: string;
   email: string;
@@ -237,13 +240,21 @@ export interface JwtPayload {
   ambulance_id: string | null;
   hospital_id: string | null;
   volunteer_id: string | null;
+  tv?: number;
+  iss?: string;
+  aud?: string;
   exp: number;
 }
 
-export function signToken(payload: Omit<JwtPayload, 'exp'>, ttlSeconds = 3600): string {
+export function signToken(payload: Omit<JwtPayload, 'exp' | 'iss' | 'aud'>, ttlSeconds = 3600): string {
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
   const body = Buffer.from(
-    JSON.stringify({ ...payload, exp: Math.floor(Date.now() / 1000) + ttlSeconds }),
+    JSON.stringify({
+      ...payload,
+      iss: JWT_ISSUER,
+      aud: JWT_AUDIENCE,
+      exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+    }),
   ).toString('base64url');
   const sig = crypto
     .createHmac('sha256', JWT_SECRET)
@@ -268,6 +279,9 @@ export function verifyToken(token: string): JwtPayload | null {
     }
     const decoded = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as JwtPayload;
     if (!decoded.exp || decoded.exp < Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    if (decoded.iss !== JWT_ISSUER || decoded.aud !== JWT_AUDIENCE) {
       return null;
     }
     return decoded;
@@ -606,6 +620,7 @@ export function initDatabase(): void {
   ensureColumn('hospitals', 'oxygen_available', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('hospitals', 'ot_available', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('hospitals', 'blood_bank_available', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('users', 'token_version', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('incidents', 'victim_user_id', 'TEXT');
   ensureColumn('incidents', 'crash_sensor_triggered', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('incidents', 'coords_enc', 'TEXT');

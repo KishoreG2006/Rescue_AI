@@ -1,31 +1,66 @@
-import { decryptField, encryptField } from './crypto.ts';
+import { DecryptionError, decryptField, encryptField } from './crypto.ts';
 import { db, getUserProfileByRow, getVictimSnapshot, insertSecurityEvent } from './db.ts';
+
+export class CoordinateIntegrityError extends Error {
+  constructor(message = 'Encrypted GPS coordinate verification failed.') {
+    super(message);
+    this.name = 'CoordinateIntegrityError';
+  }
+}
+
+export function isValidLatLon(lat: unknown, lon: unknown): boolean {
+  return (
+    typeof lat === 'number' &&
+    typeof lon === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lon) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lon >= -180 &&
+    lon <= 180
+  );
+}
 
 export function coarsenCoord(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
 export function encryptCoords(latitude: number, longitude: number, aad: string): string {
+  if (!isValidLatLon(latitude, longitude)) {
+    throw new RangeError('Latitude must be in [-90, 90] and longitude in [-180, 180].');
+  }
   return encryptField(JSON.stringify({ latitude, longitude }), aad);
 }
 
 export function decryptCoords(
   row: Record<string, unknown>,
   aad: string,
-): { latitude: number; longitude: number } {
+): { latitude: number; longitude: number; source: 'encrypted' | 'legacy_plaintext' } {
   const fallbackLat = Number(row.latitude ?? 0);
   const fallbackLon = Number(row.longitude ?? 0);
   if (!row.coords_enc) {
-    return { latitude: fallbackLat, longitude: fallbackLon };
+    return { latitude: fallbackLat, longitude: fallbackLon, source: 'legacy_plaintext' };
   }
-  const parsed = JSON.parse(decryptField(String(row.coords_enc), aad)) as {
-    latitude?: number;
-    longitude?: number;
-  };
-  return {
-    latitude: typeof parsed.latitude === 'number' ? parsed.latitude : fallbackLat,
-    longitude: typeof parsed.longitude === 'number' ? parsed.longitude : fallbackLon,
-  };
+  try {
+    const parsed = JSON.parse(decryptField(String(row.coords_enc), aad)) as {
+      latitude?: number;
+      longitude?: number;
+    };
+    if (!isValidLatLon(parsed.latitude, parsed.longitude)) {
+      throw new CoordinateIntegrityError('Decrypted GPS coordinates are out of valid bounds.');
+    }
+    return {
+      latitude: Number(parsed.latitude),
+      longitude: Number(parsed.longitude),
+      source: 'encrypted',
+    };
+  } catch (err) {
+    if (err instanceof CoordinateIntegrityError) throw err;
+    if (err instanceof DecryptionError) {
+      throw new CoordinateIntegrityError('Encrypted GPS coordinate authentication failed.');
+    }
+    throw new CoordinateIntegrityError('Encrypted GPS coordinate payload is malformed.');
+  }
 }
 
 export type AuthUser = ReturnType<typeof getUserProfileByRow>;
@@ -122,14 +157,12 @@ export function formatIncidentForUser(user: AuthUser, r: Record<string, unknown>
 
   let latitude = coarsenCoord(Number(r.latitude ?? 0));
   let longitude = coarsenCoord(Number(r.longitude ?? 0));
+  let coordsSource: 'coarse' | 'encrypted' | 'legacy_plaintext' = 'coarse';
   if (canViewExactDetails) {
-    try {
-      const exact = decryptCoords(r, `incidents|${String(r.incident_id)}|${String(r.organization_id)}|coords`);
-      latitude = exact.latitude;
-      longitude = exact.longitude;
-    } catch {
-      // Fall back to coarse coordinates if encrypted coordinates fail verification
-    }
+    const exact = decryptCoords(r, `incidents|${String(r.incident_id)}|${String(r.organization_id)}|coords`);
+    latitude = exact.latitude;
+    longitude = exact.longitude;
+    coordsSource = exact.source;
   }
 
   const victimUserId = r.victim_user_id ? String(r.victim_user_id) : null;
@@ -138,6 +171,7 @@ export function formatIncidentForUser(user: AuthUser, r: Record<string, unknown>
     ...rest,
     latitude,
     longitude,
+    coords_source: coordsSource,
     is_simulation: Boolean(r.is_simulation),
     crash_sensor_triggered: Boolean(r.crash_sensor_triggered),
     victim_snapshot: canViewExactDetails ? getVictimSnapshot(victimUserId) : null,

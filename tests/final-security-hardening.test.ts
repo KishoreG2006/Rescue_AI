@@ -315,7 +315,7 @@ test('13, 15-16: CSP headers, error sanitization & fail-closed production config
     headers: { 'Content-Type': 'application/json' },
     body: '{bad-json',
   });
-  assert.equal(badJson.status, 500);
+  assert.equal(badJson.status, 400);
   const badBody = await badJson.text();
   assert.equal(badBody.includes('SyntaxError'), false);
   assert.equal(badBody.includes('server.ts'), false);

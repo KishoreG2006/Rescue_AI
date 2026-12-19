@@ -1,7 +1,32 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
-import { encryptField } from './crypto.ts';
+import { decryptField, encryptField } from './crypto.ts';
 import { db, getVictimSnapshot, insertAuditLog } from './db.ts';
+
+function resolveIncidentCoords(inc: Record<string, unknown>): { latitude: number; longitude: number } {
+  const fallbackLat = Number(inc.latitude ?? 0);
+  const fallbackLon = Number(inc.longitude ?? 0);
+  if (!inc.coords_enc) return { latitude: fallbackLat, longitude: fallbackLon };
+  const parsed = JSON.parse(
+    decryptField(String(inc.coords_enc), `incidents|${String(inc.incident_id)}|${String(inc.organization_id)}|coords`),
+  ) as { latitude?: number; longitude?: number };
+  if (
+    typeof parsed.latitude !== 'number' ||
+    typeof parsed.longitude !== 'number' ||
+    !Number.isFinite(parsed.latitude) ||
+    !Number.isFinite(parsed.longitude) ||
+    parsed.latitude < -90 ||
+    parsed.latitude > 90 ||
+    parsed.longitude < -180 ||
+    parsed.longitude > 180
+  ) {
+    throw new Error('Encrypted GPS coordinate verification failed.');
+  }
+  return {
+    latitude: parsed.latitude,
+    longitude: parsed.longitude,
+  };
+}
 
 // --- CrashSense Engine ---
 const DEFAULT_ACCEL_SPIKE_MS2 = 16.0;
@@ -567,10 +592,31 @@ export async function computeRoute(
   distance_km: number;
   eta_minutes: number;
   route_provider: string;
+  eta_source: 'live_traffic' | 'road_network' | 'estimated_fallback';
   is_fallback: boolean;
+  fallback_reason?: string;
   route_geometry: Array<[number, number]>;
   alternative_routes: Array<{ label: string; distance_km: number; eta_minutes: number; provider: string }>;
 }> {
+  if (
+    !Number.isFinite(oLat) ||
+    !Number.isFinite(oLon) ||
+    !Number.isFinite(dLat) ||
+    !Number.isFinite(dLon) ||
+    oLat < -90 ||
+    oLat > 90 ||
+    dLat < -90 ||
+    dLat > 90 ||
+    oLon < -180 ||
+    oLon > 180 ||
+    dLon < -180 ||
+    dLon > 180
+  ) {
+    throw new RangeError('Invalid route origin or destination coordinates.');
+  }
+
+  let fallbackReason = 'external_routing_unconfigured';
+
   // 1. Google Maps Routes API (traffic-aware) if API key is configured
   const googleKey = (process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
   if (googleKey && googleKey !== 'MY_GOOGLE_MAPS_API_KEY') {
@@ -606,39 +652,45 @@ export async function computeRoute(
         const encoded = data.routes?.[0]?.polyline?.encodedPolyline;
         if (data.routes && encoded) {
           const primary = data.routes[0];
-          const durSec = Number(String(primary.duration || '0s').replace('s', '')) || 60;
-          const distKm = Number(((primary.distanceMeters || 0) / 1000).toFixed(3));
-          const coords = decodePolyline(encoded);
-          const alts = data.routes.slice(1).map((r, idx) => ({
-            label: r.description || `Alt Route ${idx + 1}`,
-            distance_km: Number(((r.distanceMeters || 0) / 1000).toFixed(3)),
-            eta_minutes: Math.max(1.0, Number(((Number(String(r.duration || '60s').replace('s', '')) || 60) / 60).toFixed(1))),
-            provider: 'google_routes_traffic',
-          }));
-          if (coords.length > 0) {
-            return {
-              distance_km: distKm,
-              eta_minutes: Math.max(0.5, Number((durSec / 60).toFixed(1))),
-              route_provider: 'google_routes_traffic',
-              is_fallback: false,
-              route_geometry: coords,
-              alternative_routes: alts,
-            };
+          const durSec = Number(String(primary.duration || '0s').replace('s', ''));
+          if (Number.isFinite(durSec) && durSec > 0 && Number.isFinite(primary.distanceMeters)) {
+            const distKm = Number(((primary.distanceMeters || 0) / 1000).toFixed(3));
+            const coords = decodePolyline(encoded);
+            const alts = data.routes.slice(1).map((r, idx) => ({
+              label: r.description || `Alt Route ${idx + 1}`,
+              distance_km: Number(((r.distanceMeters || 0) / 1000).toFixed(3)),
+              eta_minutes: Math.max(1.0, Number(((Number(String(r.duration || '60s').replace('s', '')) || 60) / 60).toFixed(1))),
+              provider: 'google_routes_traffic',
+            }));
+            if (coords.length > 0) {
+              return {
+                distance_km: distKm,
+                eta_minutes: Math.max(0.5, Number((durSec / 60).toFixed(1))),
+                route_provider: 'google_routes_traffic',
+                eta_source: 'live_traffic',
+                is_fallback: false,
+                route_geometry: coords,
+                alternative_routes: alts,
+              };
+            }
           }
         }
-      } else if (res.status === 429 || res.status === 403 || res.status === 400) {
-        // Halt immediately without retrying on quota/auth/invalid argument errors, then fall through to OSRM/local routing.
+        fallbackReason = 'google_routes_empty_or_invalid';
+      } else {
+        fallbackReason = `google_routes_http_${res.status}`;
       }
     } catch {
-      // Fall through to OSRM / local A* / Haversine
+      fallbackReason = 'google_routes_unavailable_or_timeout';
     }
   }
 
   // 2. OSRM road network routing
   const osrmBase = (process.env.SAFEROUTE_OSRM_URL || 'https://router.project-osrm.org').replace(/\/$/, '');
+  const isProd = (process.env.RESCUENET_ENV || 'development').trim().toLowerCase() === 'production';
   try {
     const parsed = new URL(osrmBase);
-    if (parsed.protocol === 'https:') {
+    const isLocalTestHost = !isProd && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+    if (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && isLocalTestHost)) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 3500);
       const url = `${osrmBase}/route/v1/driving/${oLon},${oLat};${dLon},${dLat}?overview=full&geometries=geojson&alternatives=true`;
@@ -649,7 +701,15 @@ export async function computeRoute(
           code?: string;
           routes?: Array<{ distance: number; duration: number; geometry?: { coordinates?: number[][] } }>;
         };
-        if (data.code === 'Ok' && data.routes && data.routes[0]) {
+        if (
+          data.code === 'Ok' &&
+          data.routes &&
+          data.routes[0] &&
+          Number.isFinite(data.routes[0].distance) &&
+          Number.isFinite(data.routes[0].duration) &&
+          data.routes[0].distance >= 0 &&
+          data.routes[0].duration >= 0
+        ) {
           const r = data.routes[0];
           const coords = (r.geometry?.coordinates || []).map(([lon, lat]) => [lat, lon] as [number, number]);
           const alts = data.routes.slice(1).map((alt, idx) => ({
@@ -663,16 +723,20 @@ export async function computeRoute(
               distance_km: Number((r.distance / 1000).toFixed(3)),
               eta_minutes: Math.max(0.5, Number((r.duration / 60).toFixed(1))),
               route_provider: 'osrm',
+              eta_source: 'road_network',
               is_fallback: false,
               route_geometry: coords,
               alternative_routes: alts,
             };
           }
         }
+        fallbackReason = data.code ? `osrm_${data.code}` : 'osrm_invalid_response';
+      } else {
+        fallbackReason = `osrm_http_${res.status}`;
       }
     }
   } catch {
-    // Fall through cleanly to local A* road graph or Haversine
+    fallbackReason = 'osrm_unavailable_or_timeout';
   }
 
   // 3. Local A* arterial road graph (explicitly marked fallback without live traffic)
@@ -683,7 +747,9 @@ export async function computeRoute(
       distance_km: astar.distance_km,
       eta_minutes: astar.eta_minutes,
       route_provider: 'local_astar_road_graph',
+      eta_source: 'estimated_fallback',
       is_fallback: true,
+      fallback_reason: fallbackReason,
       route_geometry: astar.route_geometry,
       alternative_routes: [
         {
@@ -703,7 +769,9 @@ export async function computeRoute(
     distance_km: dist,
     eta_minutes: eta,
     route_provider: 'haversine_fallback',
+    eta_source: 'estimated_fallback',
     is_fallback: true,
+    fallback_reason: fallbackReason,
     route_geometry: [
       [oLat, oLon],
       [dLat, dLon],
@@ -1156,6 +1224,8 @@ export async function triggerEmergencyOrchestration(params: {
   const now = new Date().toISOString();
   const orchId = `ORCH-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
+  const incCoords = resolveIncidentCoords(inc);
+
   // 1. Dispatch SMS / In-app Admin alerts automatically
   const smsResults = await dispatchEmergencySmsNotifications(params.organizationId, params.incidentId, params.actor);
 
@@ -1163,16 +1233,16 @@ export async function triggerEmergencyOrchestration(params: {
   const volunteerAlerts = discoverAndNotifyVolunteers(
     params.organizationId,
     params.incidentId,
-    Number(inc.latitude),
-    Number(inc.longitude),
+    incCoords.latitude,
+    incCoords.longitude,
   );
 
   // 3. Find available ambulance & rank recommended hospitals
-  const bestAmb = findBestAmbulance(params.organizationId, Number(inc.latitude), Number(inc.longitude));
+  const bestAmb = findBestAmbulance(params.organizationId, incCoords.latitude, incCoords.longitude);
   const rankedHospitals = await recommendHospitals(
     params.organizationId,
-    Number(inc.latitude),
-    Number(inc.longitude),
+    incCoords.latitude,
+    incCoords.longitude,
     inc,
   );
   const topHospital = rankedHospitals[0] || null;
@@ -1187,8 +1257,8 @@ export async function triggerEmergencyOrchestration(params: {
     const routeToScene = await computeRoute(
       Number(bestAmb.latitude),
       Number(bestAmb.longitude),
-      Number(inc.latitude),
-      Number(inc.longitude),
+      incCoords.latitude,
+      incCoords.longitude,
     );
     ambEta = routeToScene.eta_minutes;
     assignmentId = `RTE-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;

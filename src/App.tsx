@@ -1212,7 +1212,7 @@ export function App() {
       <DemoWalkthroughModal
         isOpen={demoModalOpen}
         onClose={() => setDemoModalOpen(false)}
-        onJumpToPortal={(p) => setPortal(p)}
+        onJumpToPortal={(p: PortalKey) => setPortal(p)}
       />
     </div>
   );

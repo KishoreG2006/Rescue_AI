@@ -19,10 +19,12 @@ import {
   assertVolunteerAssignmentAccess,
   canAccessIncident,
   coarsenCoord,
+  CoordinateIntegrityError,
   decryptCoords,
   encryptCoords,
   formatIncidentForUser,
   isIncidentAssignedToHospital,
+  isValidLatLon,
   resolveVolunteerIdForUser,
 } from './server/authz.ts';
 import {
@@ -190,6 +192,17 @@ function requireAuth(permission?: string) {
       res.status(401).json({ error: 'Account inactive or not found.' });
       return;
     }
+    const currentTokenVersion = Number(row.token_version ?? 1);
+    if (decoded.tv !== undefined && decoded.tv !== currentTokenVersion) {
+      insertSecurityEvent(
+        'REVOKED_TOKEN_REJECTED',
+        `Rejected revoked JWT (tv=${decoded.tv}, current=${currentTokenVersion}) for user ${decoded.sub}`,
+        String(row.organization_id),
+        decoded.sub,
+      );
+      res.status(401).json({ error: 'Session has been revoked. Please sign in again.' });
+      return;
+    }
     const profile = getUserProfileByRow(row);
     if (permission && !profile.permissions.includes(permission)) {
       insertSecurityEvent(
@@ -230,20 +243,13 @@ function formatHospitalRow(r: Record<string, unknown>) {
 
 function formatIncidentRow(r: Record<string, unknown>) {
   const victimUserId = r.victim_user_id ? String(r.victim_user_id) : null;
-  let latitude = Number(r.latitude ?? 0);
-  let longitude = Number(r.longitude ?? 0);
-  try {
-    const exact = decryptCoords(r, `incidents|${String(r.incident_id)}|${String(r.organization_id)}|coords`);
-    latitude = exact.latitude;
-    longitude = exact.longitude;
-  } catch {
-    // Fall back to coarse coordinates
-  }
+  const exact = decryptCoords(r, `incidents|${String(r.incident_id)}|${String(r.organization_id)}|coords`);
   const { coords_enc: _omitCoordsEnc, ...rest } = r;
   return {
     ...rest,
-    latitude,
-    longitude,
+    latitude: exact.latitude,
+    longitude: exact.longitude,
+    coords_source: exact.source,
     is_simulation: Boolean(r.is_simulation),
     crash_sensor_triggered: Boolean(r.crash_sensor_triggered),
     victim_snapshot: getVictimSnapshot(victimUserId),
@@ -674,6 +680,7 @@ app.post('/api/auth/bootstrap-admin', (req, res) => {
     ambulance_id: profile.ambulance_id,
     hospital_id: profile.hospital_id,
     volunteer_id: profile.volunteer_id,
+    tv: Number(updated.token_version ?? 1),
   });
   res.json({
     access_token: token,
@@ -981,6 +988,7 @@ app.post('/api/auth/register', (req, res) => {
     ambulance_id: profile.ambulance_id,
     hospital_id: profile.hospital_id,
     volunteer_id: profile.volunteer_id,
+    tv: Number(created.token_version ?? 1),
   });
 
   res.status(201).json({
@@ -1053,6 +1061,7 @@ app.post('/api/auth/login', (req, res) => {
     ambulance_id: profile.ambulance_id,
     hospital_id: profile.hospital_id,
     volunteer_id: profile.volunteer_id,
+    tv: Number(row.token_version ?? 1),
   });
 
   insertAuditLog(profile.organization_id, 'USER_LOGIN', profile.user_id, profile.email, `Role=${profile.role}`);
@@ -1070,6 +1079,17 @@ app.post('/api/auth/demo-session', (_req, res) => {
 
 app.get('/api/auth/me', requireAuth(), (req: AuthedRequest, res) => {
   res.json({ user: req.authUser });
+});
+
+app.post('/api/auth/logout', requireAuth(), (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  db.prepare('UPDATE users SET token_version = COALESCE(token_version, 1) + 1, updated_at = ? WHERE user_id = ?').run(
+    new Date().toISOString(),
+    user.user_id,
+  );
+  terminateUserWebSockets(user.user_id, 'User signed out');
+  insertSecurityEvent('USER_LOGOUT', `Session revoked for ${user.email}`, user.organization_id, user.user_id, user.email);
+  res.json({ ok: true });
 });
 
 app.post('/api/auth/ws-ticket', requireAuth(), (req: AuthedRequest, res) => {
@@ -1345,9 +1365,10 @@ app.post('/api/crash-sense/events/:eventId/confirm', requireAuth('crash_sense:ev
     return;
   }
 
-  const { decision } = req.body as { decision?: 'CONFIRM' | 'DISMISS' };
+  const { decision, action } = req.body as { decision?: 'CONFIRM' | 'DISMISS'; action?: 'CONFIRM' | 'DISMISS' };
+  const resolvedDecision = decision || action;
   const now = new Date().toISOString();
-  if (decision === 'DISMISS') {
+  if (resolvedDecision === 'DISMISS') {
     db.prepare("UPDATE crash_sense_events SET confirmation_status = 'DISMISSED' WHERE event_id = ?").run(
       req.params.eventId,
     );
@@ -1429,12 +1450,12 @@ app.post('/api/incidents/sos', requireAuth('incident:simulate'), async (req: Aut
     notes?: string;
     is_simulation?: boolean;
   };
-  if (typeof latitude !== 'number' || !Number.isFinite(latitude) || typeof longitude !== 'number' || !Number.isFinite(longitude)) {
-    res.status(400).json({ error: 'Valid numeric latitude and longitude are required.' });
+  if (!isValidLatLon(latitude, longitude)) {
+    res.status(400).json({ error: 'Valid numeric latitude [-90, 90] and longitude [-180, 180] are required.' });
     return;
   }
-  const lat = latitude;
-  const lon = longitude;
+  const lat = Number(latitude);
+  const lon = Number(longitude);
   const now = new Date().toISOString();
   const incId = `SOS-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
   const coordsEnc = encryptCoords(lat, lon, `incidents|${incId}|${orgId}|coords`);
@@ -1843,20 +1864,13 @@ app.post('/api/rescue-mesh/relay', requireAuth('rescue_mesh:relay'), async (req:
 });
 
 function formatPacket(r: Record<string, unknown>) {
-  let latitude = Number(r.latitude ?? 0);
-  let longitude = Number(r.longitude ?? 0);
-  try {
-    const exact = decryptCoords(r, `rescue_mesh_packets|${String(r.packet_id)}|${String(r.organization_id)}|coords`);
-    latitude = exact.latitude;
-    longitude = exact.longitude;
-  } catch {
-    // Fall back to coarse coordinates
-  }
+  const exact = decryptCoords(r, `rescue_mesh_packets|${String(r.packet_id)}|${String(r.organization_id)}|coords`);
   const { coords_enc: _omitCoordsEnc, ...rest } = r;
   return {
     ...rest,
-    latitude,
-    longitude,
+    latitude: exact.latitude,
+    longitude: exact.longitude,
+    coords_source: exact.source,
     is_simulation: Boolean(r.is_simulation),
     encryption_metadata: JSON.parse(String(r.encryption_metadata_json || '{}')),
   };
@@ -2089,11 +2103,18 @@ app.get('/api/volunteers/nearby', requireAuth('volunteer:discover'), (req: Authe
 app.get('/api/ambulances', requireAuth('ambulance:read'), (req: AuthedRequest, res) => {
   const user = req.authUser!;
   const orgId = resolveTargetOrg(req);
-  const rows =
+  const rows = (
     user.role === 'SUPER_ADMIN' && !req.query.organization_id
       ? db.prepare('SELECT * FROM ambulances ORDER BY ambulance_id ASC').all()
-      : db.prepare('SELECT * FROM ambulances WHERE organization_id = ? ORDER BY ambulance_id ASC').all(orgId);
-  res.json({ ambulances: rows });
+      : db.prepare('SELECT * FROM ambulances WHERE organization_id = ? ORDER BY ambulance_id ASC').all(orgId)
+  ) as Array<Record<string, unknown>>;
+  const nowMs = Date.now();
+  res.json({
+    ambulances: rows.map((a) => ({
+      ...a,
+      location_stale: nowMs - Date.parse(String(a.updated_at || '')) > 300_000,
+    })),
+  });
 });
 
 app.post('/api/ambulances', requireAuth('ambulance:register'), (req: AuthedRequest, res) => {
@@ -2112,6 +2133,12 @@ app.post('/api/ambulances', requireAuth('ambulance:register'), (req: AuthedReque
 
   if (!String(callsign || '').trim() || !String(registration_number || '').trim()) {
     res.status(400).json({ error: 'Ambulance callsign and registration number are required.' });
+    return;
+  }
+  const parsedLat = latitude === undefined ? 0 : Number(latitude);
+  const parsedLon = longitude === undefined ? 0 : Number(longitude);
+  if (!isValidLatLon(parsedLat, parsedLon)) {
+    res.status(400).json({ error: 'Ambulance latitude [-90, 90] and longitude [-180, 180] must be valid.' });
     return;
   }
 
@@ -2175,9 +2202,13 @@ app.get('/api/safe-route/hospitals/recommend', requireAuth('safe_route:read'), a
       | Record<string, unknown>
       | undefined;
     if (inc) {
-      lat = Number(inc.latitude);
-      lon = Number(inc.longitude);
+      const exact = decryptCoords(inc, `incidents|${String(inc.incident_id)}|${String(inc.organization_id)}|coords`);
+      lat = exact.latitude;
+      lon = exact.longitude;
     }
+  } else if (!isValidLatLon(lat, lon)) {
+    res.status(400).json({ error: 'Valid numeric lat [-90, 90] and lon [-180, 180] are required.' });
+    return;
   }
   const recommendations = await recommendHospitals(orgId, lat, lon, inc || null);
   res.json({
@@ -2242,7 +2273,10 @@ app.get('/api/driver/:ambulanceId/assignment', requireAuth('driver:read_assignme
   const firstAidReports = incident ? getFirstAidReportsForIncident(String(incident.incident_id)) : [];
 
   res.json({
-    ambulance: amb,
+    ambulance: {
+      ...amb,
+      location_stale: Date.now() - Date.parse(String(amb.updated_at || '')) > 300_000,
+    },
     incident: incident ? formatIncidentRow(incident) : null,
     assignment: assignment
       ? {
@@ -2291,6 +2325,10 @@ app.post('/api/driver/:ambulanceId/select-hospital', requireAuth('driver:update_
     .get(hospital_id || '', String(amb.organization_id)) as Record<string, unknown> | undefined;
   if (!hosp) {
     res.status(404).json({ error: 'Hospital not found in organization.' });
+    return;
+  }
+  if (String(hosp.readiness) === 'DIVERT' || String(hosp.ed_status) === 'DIVERT') {
+    res.status(409).json({ error: 'Selected hospital is currently on DIVERT.' });
     return;
   }
 
@@ -2406,15 +2444,14 @@ app.post('/api/driver/:ambulanceId/status', requireAuth('driver:update_status'),
     )
     .get(ambulanceId) as Record<string, unknown> | undefined;
 
-  if (
-    typeof latitude === 'number' &&
-    Number.isFinite(latitude) &&
-    typeof longitude === 'number' &&
-    Number.isFinite(longitude)
-  ) {
+  if (latitude !== undefined || longitude !== undefined) {
+    if (!isValidLatLon(latitude, longitude)) {
+      res.status(400).json({ error: 'Latitude must be in [-90, 90] and longitude in [-180, 180].' });
+      return;
+    }
     db.prepare('UPDATE ambulances SET latitude = ?, longitude = ?, updated_at = ? WHERE ambulance_id = ?').run(
-      latitude,
-      longitude,
+      Number(latitude),
+      Number(longitude),
       now,
       ambulanceId,
     );
@@ -2438,8 +2475,29 @@ app.post('/api/driver/:ambulanceId/status', requireAuth('driver:update_status'),
     .get(incId) as Record<string, unknown> | undefined;
 
   if (action === 'LOCATION_PING') {
+    let route = null;
+    if (isValidLatLon(latitude, longitude)) {
+      const exactInc = decryptCoords(inc, `incidents|${incId}|${orgId}|coords`);
+      route = await computeRoute(Number(latitude), Number(longitude), exactInc.latitude, exactInc.longitude);
+      db.prepare(
+        `UPDATE safe_route_assignments
+         SET route_provider = ?, is_fallback = ?, distance_km = ?, eta_minutes = ?,
+             route_geometry_json = ?, alternative_routes_json = ?, updated_at = ?
+         WHERE incident_id = ? AND ambulance_id = ? AND hospital_id IS NULL`,
+      ).run(
+        route.route_provider,
+        route.is_fallback ? 1 : 0,
+        route.distance_km,
+        route.eta_minutes,
+        JSON.stringify(route.route_geometry),
+        JSON.stringify(route.alternative_routes),
+        now,
+        incId,
+        ambulanceId,
+      );
+    }
     broadcastOrgEvent(orgId, 'ambulance:moved', { ambulance_id: ambulanceId, incident_id: incId });
-    res.json({ ok: true, action: 'LOCATION_PING' });
+    res.json({ ok: true, action: 'LOCATION_PING', updated_at: now, route });
     return;
   }
 
@@ -2609,7 +2667,8 @@ app.post('/api/orchestration/:orchestrationId/override-ambulance', requireAuth('
   const inc = db
     .prepare('SELECT * FROM incidents WHERE incident_id = ?')
     .get(String(orch.incident_id)) as Record<string, unknown>;
-  const route = await computeRoute(Number(amb.latitude), Number(amb.longitude), Number(inc.latitude), Number(inc.longitude));
+  const exactInc = decryptCoords(inc, `incidents|${String(inc.incident_id)}|${String(inc.organization_id)}|coords`);
+  const route = await computeRoute(Number(amb.latitude), Number(amb.longitude), exactInc.latitude, exactInc.longitude);
   const now = new Date().toISOString();
 
   if (orch.assigned_ambulance_id) {
@@ -2917,15 +2976,18 @@ app.get('/api/hospitals/:hospitalId/incoming', requireAuth('hospital:read'), (re
     .all(req.params.hospitalId) as Array<Record<string, unknown>>;
 
   res.json({
-    incoming: rows.map((r) => ({
-      incident: {
-        incident_id: r.incident_id,
-        organization_id: r.organization_id,
-        victim_user_id: r.victim_user_id || null,
-        status: r.status,
-        priority: r.priority,
-        latitude: r.latitude,
-        longitude: r.longitude,
+    incoming: rows.map((r) => {
+      const exact = decryptCoords(r, `incidents|${String(r.incident_id)}|${String(r.organization_id)}|coords`);
+      return {
+        incident: {
+          incident_id: r.incident_id,
+          organization_id: r.organization_id,
+          victim_user_id: r.victim_user_id || null,
+          status: r.status,
+          priority: r.priority,
+          latitude: exact.latitude,
+          longitude: exact.longitude,
+          coords_source: exact.source,
         speed: r.speed,
         impact_score: r.impact_score,
         airbag_status: r.airbag_status,
@@ -2948,7 +3010,8 @@ app.get('/api/hospitals/:hospitalId/incoming', requireAuth('hospital:read'), (re
       handover_sbar: r.handover_sbar_json ? JSON.parse(String(r.handover_sbar_json)) : null,
       first_aid_reports: getFirstAidReportsForIncident(String(r.incident_id)),
       updated_at: r.updated_at,
-    })),
+      };
+    }),
   });
 });
 
@@ -3196,6 +3259,15 @@ app.post('/api/admin/organizations', requireAuth('org:manage'), (req: AuthedRequ
     return;
   }
   const cleanId = organization_id.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  if (!cleanId) {
+    res.status(400).json({ error: 'organization_id must contain alphanumeric, hyphen, or underscore characters.' });
+    return;
+  }
+  const existingOrg = db.prepare('SELECT 1 FROM organizations WHERE organization_id = ?').get(cleanId);
+  if (existingOrg) {
+    res.status(409).json({ error: 'Organization already exists.' });
+    return;
+  }
   const now = new Date().toISOString();
   db.prepare('INSERT INTO organizations (organization_id, name, region, created_at) VALUES (?, ?, ?, ?)').run(
     cleanId,
@@ -3231,8 +3303,10 @@ app.post('/api/admin/users', requireAuth('admin:users_manage'), (req: AuthedRequ
     ambulance_id?: string | null;
     hospital_id?: string | null;
   };
-  if (!email?.trim() || !display_name?.trim() || !password || password.length < 8) {
-    res.status(400).json({ error: 'Valid email, display_name, and password (>= 8 chars) required.' });
+  const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const cleanName = typeof display_name === 'string' ? display_name.trim() : '';
+  if (!cleanEmail || cleanEmail.length > 254 || !EMAIL_REGEX.test(cleanEmail) || cleanName.length < 2 || cleanName.length > 100 || !password || password.length < 8 || password.length > 128) {
+    res.status(400).json({ error: 'Valid email, display_name (2-100 chars), and password (8-128 chars) required.' });
     return;
   }
   if (!ROLE_PERMISSION_MATRIX[role]) {
@@ -3244,6 +3318,16 @@ app.post('/api/admin/users', requireAuth('admin:users_manage'), (req: AuthedRequ
     res.status(403).json({ error: 'Only SUPER_ADMIN can create another SUPER_ADMIN.' });
     return;
   }
+  const orgExists = db.prepare('SELECT 1 FROM organizations WHERE organization_id = ?').get(targetOrg);
+  if (!orgExists) {
+    res.status(404).json({ error: 'Target organization not found.' });
+    return;
+  }
+  const dup = db.prepare('SELECT 1 FROM users WHERE LOWER(email) = ?').get(cleanEmail);
+  if (dup) {
+    res.status(409).json({ error: 'An account with this email already exists.' });
+    return;
+  }
   const uid = `USR-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
   const now = new Date().toISOString();
   db.prepare(
@@ -3252,8 +3336,8 @@ app.post('/api/admin/users', requireAuth('admin:users_manage'), (req: AuthedRequ
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'ACTIVE', ?, ?)`,
   ).run(
     uid,
-    email.trim().toLowerCase(),
-    display_name.trim(),
+    cleanEmail,
+    cleanName,
     hashPassword(password),
     targetOrg,
     role,
@@ -3262,7 +3346,7 @@ app.post('/api/admin/users', requireAuth('admin:users_manage'), (req: AuthedRequ
     now,
     now,
   );
-  insertAuditLog(targetOrg, 'USER_CREATED', uid, actor.email, `Created ${email} (${role})`);
+  insertAuditLog(targetOrg, 'USER_CREATED', uid, actor.email, `Created ${cleanEmail} (${role})`);
   const created = db.prepare('SELECT * FROM users WHERE user_id = ?').get(uid) as Record<string, unknown>;
   res.status(201).json({ user: getUserProfileByRow(created) });
 });
@@ -3355,7 +3439,9 @@ app.patch('/api/admin/users/:userId/status', requireAuth('admin:users_manage'), 
     res.status(400).json({ error: 'Status must be ACTIVE, SUSPENDED, LOCKED, or DELETED.' });
     return;
   }
-  db.prepare('UPDATE users SET status = ?, updated_at = ? WHERE user_id = ? AND organization_id = ?').run(
+  db.prepare(
+    'UPDATE users SET status = ?, token_version = COALESCE(token_version, 1) + 1, updated_at = ? WHERE user_id = ? AND organization_id = ?',
+  ).run(
     nextStatus,
     new Date().toISOString(),
     req.params.userId,
@@ -3442,100 +3528,155 @@ app.get('/api/admin/security-events', requireAuth('admin:security_read'), (req: 
 });
 
 // --- Authenticated AI Services (Gemini 4 Hydrogen + Deterministic Fallbacks) ---
+const AI_RATE_WINDOW_MS = 60_000;
+const AI_RATE_MAX_REQUESTS = 15;
+const aiRateLimits = new Map<string, { count: number; resetAt: number }>();
+
+function checkAiRateLimit(userId: string): boolean {
+  const now = Date.now();
+  if (aiRateLimits.size >= 5000) {
+    for (const [k, v] of aiRateLimits.entries()) {
+      if (v.resetAt < now) aiRateLimits.delete(k);
+    }
+  }
+  const entry = aiRateLimits.get(userId);
+  if (!entry || entry.resetAt < now) {
+    aiRateLimits.set(userId, { count: 1, resetAt: now + AI_RATE_WINDOW_MS });
+    return true;
+  }
+  if (entry.count >= AI_RATE_MAX_REQUESTS) {
+    return false;
+  }
+  entry.count += 1;
+  return true;
+}
+
 app.post('/api/ai/first-aid', requireAuth('ai:first_aid'), async (req: AuthedRequest, res) => {
   const user = req.authUser!;
-  const { query, preferred_language, incident_context, incident_id } = req.body as {
-    query: string;
-    preferred_language?: 'en' | 'ta';
-    incident_context?: string;
-    incident_id?: string;
-  };
-  if (!query?.trim()) {
-    res.status(400).json({ error: 'Query is required.' });
+  if (!checkAiRateLimit(user.user_id)) {
+    res.status(429).json({ error: 'AI rate limit exceeded. Please wait before retrying.' });
     return;
   }
-  const result = await generateFirstAidGuidance({
-    query: query.trim(),
-    preferred_language: preferred_language === 'ta' ? 'ta' : 'en',
-    incident_context,
-  });
-
-  if (incident_id?.trim()) {
-    const inc = db.prepare('SELECT * FROM incidents WHERE incident_id = ?').get(incident_id.trim()) as
+  const { query, situation, preferred_language, language, incident_context, incident_id } = req.body as {
+    query?: unknown;
+    situation?: unknown;
+    preferred_language?: 'en' | 'ta';
+    language?: 'en' | 'ta';
+    incident_context?: unknown;
+    incident_id?: unknown;
+  };
+  const effectiveQuery = typeof query === 'string' ? query : situation;
+  const effectiveLang = preferred_language || language;
+  if (typeof effectiveQuery !== 'string' || !effectiveQuery.trim() || effectiveQuery.trim().length > 2000) {
+    res.status(400).json({ error: 'Query (1-2000 chars) is required.' });
+    return;
+  }
+  const incIdTrimmed = typeof incident_id === 'string' ? incident_id.trim() : '';
+  let targetInc: Record<string, unknown> | undefined;
+  if (incIdTrimmed) {
+    targetInc = db.prepare('SELECT * FROM incidents WHERE incident_id = ?').get(incIdTrimmed) as
       | Record<string, unknown>
       | undefined;
-    if (inc && assertOrgAccess(user, String(inc.organization_id), 'first_aid_report')) {
-      const reportId = `FAR-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-      const now = new Date().toISOString();
-      db.prepare(
-        `INSERT INTO first_aid_reports (
-          report_id, organization_id, incident_id, reported_by, language, raw_input,
-          structured_summary_json, safe_actions_json, emergency_level, provider, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        reportId,
-        String(inc.organization_id),
-        incident_id.trim(),
-        user.email,
-        result.language,
-        query.trim(),
-        JSON.stringify(result.structured_summary),
-        JSON.stringify(result.immediate_safe_actions),
-        result.emergency_level,
-        result.provider,
-        now,
-      );
-      insertAuditLog(
-        String(inc.organization_id),
-        'FIRST_AID_REPORT_ATTACHED',
-        incident_id.trim(),
-        user.email,
-        `Attached FirstAid summary (${result.emergency_level})`,
-      );
-      broadcastOrgEvent(String(inc.organization_id), 'first_aid:reported', {
-        incident_id: incident_id.trim(),
-        report_id: reportId,
-      });
+    if (targetInc && !canAccessIncident(user, targetInc)) {
+      res.status(403).json({ error: 'Incident access denied.' });
+      return;
     }
+  }
+
+  const result = await generateFirstAidGuidance({
+    query: effectiveQuery.trim(),
+    preferred_language: effectiveLang === 'ta' ? 'ta' : 'en',
+    incident_context: typeof incident_context === 'string' ? incident_context : undefined,
+  });
+
+  if (targetInc) {
+    const reportId = `FAR-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO first_aid_reports (
+        report_id, organization_id, incident_id, reported_by, language, raw_input,
+        structured_summary_json, safe_actions_json, emergency_level, provider, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      reportId,
+      String(targetInc.organization_id),
+      incIdTrimmed,
+      user.email,
+      result.language,
+      effectiveQuery.trim().slice(0, 1500),
+      JSON.stringify(result.structured_summary),
+      JSON.stringify(result.immediate_safe_actions),
+      result.emergency_level,
+      result.provider,
+      now,
+    );
+    insertAuditLog(
+      String(targetInc.organization_id),
+      'FIRST_AID_REPORT_ATTACHED',
+      incIdTrimmed,
+      user.email,
+      `Attached FirstAid summary (${result.emergency_level})`,
+    );
+    broadcastOrgEvent(String(targetInc.organization_id), 'first_aid:reported', {
+      incident_id: incIdTrimmed,
+      report_id: reportId,
+    });
   }
 
   res.json(result);
 });
 
-app.post('/api/ai/translate', requireAuth('ai:translate'), async (req, res) => {
+app.post('/api/ai/translate', requireAuth('ai:translate'), async (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  if (!checkAiRateLimit(user.user_id)) {
+    res.status(429).json({ error: 'AI rate limit exceeded. Please wait before retrying.' });
+    return;
+  }
   const { text, source_lang, target_lang } = req.body as {
-    text: string;
-    source_lang: 'en' | 'ta';
-    target_lang: 'en' | 'ta';
+    text?: unknown;
+    source_lang?: unknown;
+    target_lang?: unknown;
   };
-  if (!text?.trim()) {
-    res.status(400).json({ error: 'Text is required.' });
+  if (typeof text !== 'string' || !text.trim() || text.trim().length > 1000) {
+    res.status(400).json({ error: 'Text (1-1000 chars) is required.' });
+    return;
+  }
+  const src = typeof source_lang === 'string' ? source_lang.trim().toLowerCase() : 'en';
+  const tgt = typeof target_lang === 'string' ? target_lang.trim().toLowerCase() : 'ta';
+  if ((src !== 'en' && src !== 'ta') || (tgt !== 'en' && tgt !== 'ta')) {
+    res.status(400).json({ error: 'Supported languages are en and ta only.' });
     return;
   }
   const result = await translateEmergencyText({
     text: text.trim(),
-    source_lang: source_lang === 'ta' ? 'ta' : 'en',
-    target_lang: target_lang === 'ta' ? 'ta' : 'en',
+    source_lang: src,
+    target_lang: tgt,
   });
   res.json(result);
 });
 
 app.post('/api/ai/trauma-handover', requireAuth('ai:handover'), async (req: AuthedRequest, res) => {
   const user = req.authUser!;
-  const { incident_id, notes } = req.body as { incident_id?: string; notes?: string };
-  let record: Record<string, unknown> = { incident_id: incident_id || 'SIM-EVAL', notes };
-  if (incident_id) {
-    const found = db.prepare('SELECT * FROM incidents WHERE incident_id = ?').get(incident_id) as
+  if (!checkAiRateLimit(user.user_id)) {
+    res.status(429).json({ error: 'AI rate limit exceeded. Please wait before retrying.' });
+    return;
+  }
+  const { incident_id, notes } = req.body as { incident_id?: unknown; notes?: unknown };
+  const incId = typeof incident_id === 'string' ? incident_id.trim() : '';
+  const cleanNotes = typeof notes === 'string' ? notes.trim().slice(0, 1000) : undefined;
+  let record: Record<string, unknown> = { incident_id: incId || 'SIM-EVAL', notes: cleanNotes };
+  if (incId) {
+    const found = db.prepare('SELECT * FROM incidents WHERE incident_id = ?').get(incId) as
       | Record<string, unknown>
       | undefined;
     if (found) {
-      if (!assertOrgAccess(user, String(found.organization_id), 'incident_ai_handover')) {
-        res.status(403).json({ error: 'Organization access denied.' });
+      if (!canAccessIncident(user, found)) {
+        res.status(403).json({ error: 'Incident access denied.' });
         return;
       }
       const victimSnap = getVictimSnapshot(found.victim_user_id ? String(found.victim_user_id) : null);
-      const firstAid = getFirstAidReportsForIncident(incident_id);
-      record = { ...found, notes: notes || found.notes, victim_snapshot: victimSnap, first_aid_reports: firstAid };
+      const firstAid = getFirstAidReportsForIncident(incId);
+      record = { ...found, notes: cleanNotes || found.notes, victim_snapshot: victimSnap, first_aid_reports: firstAid };
     }
   }
   const result = await generateTraumaHandover(record);
@@ -3544,18 +3685,24 @@ app.post('/api/ai/trauma-handover', requireAuth('ai:handover'), async (req: Auth
 
 app.post('/api/ai/incident-summary', requireAuth('ai:summary'), async (req: AuthedRequest, res) => {
   const user = req.authUser!;
-  const { incident_id, notes } = req.body as { incident_id?: string; notes?: string };
-  let record: Record<string, unknown> = { incident_id: incident_id || 'SIM-EVAL', notes };
-  if (incident_id) {
-    const found = db.prepare('SELECT * FROM incidents WHERE incident_id = ?').get(incident_id) as
+  if (!checkAiRateLimit(user.user_id)) {
+    res.status(429).json({ error: 'AI rate limit exceeded. Please wait before retrying.' });
+    return;
+  }
+  const { incident_id, notes } = req.body as { incident_id?: unknown; notes?: unknown };
+  const incId = typeof incident_id === 'string' ? incident_id.trim() : '';
+  const cleanNotes = typeof notes === 'string' ? notes.trim().slice(0, 1000) : undefined;
+  let record: Record<string, unknown> = { incident_id: incId || 'SIM-EVAL', notes: cleanNotes };
+  if (incId) {
+    const found = db.prepare('SELECT * FROM incidents WHERE incident_id = ?').get(incId) as
       | Record<string, unknown>
       | undefined;
     if (found) {
-      if (!assertOrgAccess(user, String(found.organization_id), 'incident_ai_summary')) {
-        res.status(403).json({ error: 'Organization access denied.' });
+      if (!canAccessIncident(user, found)) {
+        res.status(403).json({ error: 'Incident access denied.' });
         return;
       }
-      record = { ...found, notes: notes || found.notes };
+      record = { ...found, notes: cleanNotes || found.notes };
     }
   }
   const result = await generateIncidentSummary(record);
@@ -3564,6 +3711,15 @@ app.post('/api/ai/incident-summary', requireAuth('ai:summary'), async (req: Auth
 
 // --- Centralized Error Handler (Never leak stack traces or SQL errors) ---
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  if (err instanceof SyntaxError && 'body' in err) {
+    res.status(400).json({ error: 'Malformed JSON request body.' });
+    return;
+  }
+  if (err instanceof CoordinateIntegrityError) {
+    insertSecurityEvent('GPS_DECRYPTION_FAILED', err.message);
+    res.status(422).json({ error: 'Encrypted GPS coordinate verification failed.' });
+    return;
+  }
   if (!IS_PRODUCTION) {
     console.error('[RescueNet Error]', err instanceof Error ? err.message : 'Unknown error');
   }
